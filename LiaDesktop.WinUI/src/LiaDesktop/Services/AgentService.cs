@@ -112,11 +112,26 @@ public sealed class AgentService
     /// <summary>Selftest: ignore barge Decision→RunAsync so scenarios don't interleave agent turns.</summary>
     public void SuspendBargeHandling(bool suspend) => _bargeHandlingSuspended = suspend;
 
+    /// <summary>How many empty model replies occurred in the last <see cref="RunAsync"/> (0–2).</summary>
+    public int LastEmptyReplyCount { get; private set; }
+
+    /// <summary>1 if the last turn retried the model after an empty reply; else 0.</summary>
+    public int LastModelRetryCount { get; private set; }
+
+    /// <summary>True if the last turn spoke the hardcoded empty-reply fallback phrase.</summary>
+    public bool LastUsedEmptyReplyFallback { get; private set; }
+
+    public const string EmptyReplyFallbackPhrase = "Хорошо.";
+
     public static bool IsStopPhrase(string text) => StopRe.IsMatch(text);
     public static bool IsClearMemoryPhrase(string text) => ClearMemRe.IsMatch(text?.Trim() ?? "");
 
     public async Task RunAsync(string userText)
     {
+        LastEmptyReplyCount = 0;
+        LastModelRetryCount = 0;
+        LastUsedEmptyReplyFallback = false;
+
         if (IsStopPhrase(userText))
         {
             Abort();
@@ -174,18 +189,36 @@ public sealed class AgentService
         try
         {
             var cfg = _secrets.Load();
-            string reply;
-            if (cfg.Provider == "ollama")
-                reply = await OllamaChatAsync(cfg, userText, ct);
-            else
-                reply = await GeminiAgentLoopAsync(userText, ct);
+            async Task<string> OnceAsync() =>
+                cfg.Provider == "ollama"
+                    ? await OllamaChatAsync(cfg, userText, ct)
+                    : await GeminiAgentLoopAsync(userText, ct);
 
+            var reply = await OnceAsync();
             if (string.IsNullOrWhiteSpace(reply))
             {
-                _log.Info("agent: empty model reply — fallback short utterance");
-                reply = "Хорошо.";
+                LastEmptyReplyCount++;
+                LastModelRetryCount = 1;
+                _log.Info("agent: empty_reply=1 — automatic model retry");
+                reply = await OnceAsync();
+            }
+            if (string.IsNullOrWhiteSpace(reply))
+            {
+                LastEmptyReplyCount++;
+                LastUsedEmptyReplyFallback = true;
+                reply = EmptyReplyFallbackPhrase;
+                _log.Info(
+                    $"agent: empty_reply={LastEmptyReplyCount} model_retry={LastModelRetryCount} " +
+                    $"— spoken fallback «{EmptyReplyFallbackPhrase}»");
+            }
+            else if (LastEmptyReplyCount > 0)
+            {
+                _log.Info(
+                    $"agent: empty_reply={LastEmptyReplyCount} model_retry={LastModelRetryCount} " +
+                    "— retry produced text");
             }
 
+            // text_ready after retry/fallback so e2e includes empty-reply recovery
             try { App.Services.Turn.MarkTextReady(); } catch { /* */ }
             if (ct.IsCancellationRequested) return;
             await SpeakReplyAsync(reply, ct);

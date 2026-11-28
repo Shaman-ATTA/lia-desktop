@@ -499,6 +499,9 @@ jobs:
               if ($txt -notmatch 't_first_byte=') { throw "selftest missing t_first_byte= per-turn marks" }
               if ($txt -notmatch 't_playback_start=') { throw "selftest missing t_playback_start= per-turn marks" }
               if ($txt -notmatch 'engine=') { throw "selftest missing engine= (edge-ws|sapi) per-turn" }
+              if ($txt -notmatch 'empty_reply=') { throw "selftest missing empty_reply= per-turn" }
+              if ($txt -notmatch 'model_retry=') { throw "selftest missing model_retry= per-turn" }
+              if ($txt -match 'cool-down retry') { throw "live_turn must not re-roll turns in the gate" }
               if ($txt -notmatch 'control_timer') { throw "selftest missing frame_pacing control_timer (preemption probe)" }
             } else {
               if ($txt -notmatch 'vision_live: SKIP') { Write-Warning "vision_live skipped (no key)" }
