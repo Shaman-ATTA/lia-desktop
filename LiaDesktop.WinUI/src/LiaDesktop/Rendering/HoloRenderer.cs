@@ -201,8 +201,14 @@ public sealed class HoloRenderer : IDisposable
 
     public ID3D11Device? Device => _device;
 
-    /// <summary>DXGI Present sync interval: 1 ≈ 60Hz, 2–3 ≈ 20–30Hz. Idle uses 3; speaking/listening uses 1.</summary>
+    /// <summary>DXGI Present sync interval: 1 ≈ 60Hz, 2–3 ≈ 20–30Hz. Idle uses 2–3; speaking/listening uses 1.</summary>
     public int PresentInterval { get; set; } = 3;
+
+    /// <summary>True for WARP / Basic Render — Idle stays on 20 fps economy.</summary>
+    public bool IsSoftwareAdapter { get; private set; }
+
+    /// <summary>Optional GPU % hint from SystemTelemetry (updated off render thread).</summary>
+    public double LastGpuHintPct { get; set; } = -1;
 
     /// <summary>
     /// Idle throttle — visual parity with Active (arcs/hair/rings/head/materials identical).
@@ -241,8 +247,27 @@ public sealed class HoloRenderer : IDisposable
                 DriverType.Warp,
                 DeviceCreationFlags.BgraSupport,
                 new[] { FeatureLevel.Level_11_0 });
+            IsSoftwareAdapter = true;
         }
         _ctx = _device.ImmediateContext;
+        if (!IsSoftwareAdapter)
+        {
+            try
+            {
+                using var dxgi = _device.QueryInterface<IDXGIDevice>();
+                using var adapter = dxgi.GetAdapter();
+                using var a1 = adapter.QueryInterface<IDXGIAdapter1>();
+                var d = a1.Description1;
+                var desc = (d.Description ?? "").Trim();
+                IsSoftwareAdapter =
+                    (d.Flags & AdapterFlags.Software) != 0
+                    || desc.Contains("WARP", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("Microsoft Basic Render", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("Software Adapter", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { /* keep false */ }
+        }
+        Program.BootLog($"D3D adapter software={IsSoftwareAdapter}");
 
         _vs = CompileVS(HoloShaders.Vertex, out var vsBlob);
         _vsFxaa = CompileVS(HoloShaders.VertexFxaa, out var fxaaBlob);

@@ -1,3 +1,4 @@
+using LiaDesktop;
 using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -146,8 +147,18 @@ public sealed class AgentService
         var ct = _cts.Token;
         _log.Info($"→ {userText}");
         try { _ltm.AutoCaptureFromUser(userText); } catch { /* */ }
-        var turnOrigin = Stopwatch.GetTimestamp();
-        _streamTts.TurnOriginTimestamp = turnOrigin;
+        // Prefer speech-end origin when follow-up STT already marked it; else turn start.
+        try
+        {
+            var turn = App.Services.Turn;
+            if (turn.SpeechEndTs == null)
+                turn.Reset("text_turn");
+            _streamTts.TurnOriginTimestamp = turn.OriginTimestamp;
+        }
+        catch
+        {
+            _streamTts.TurnOriginTimestamp = Stopwatch.GetTimestamp();
+        }
         // Warm Edge WS while Gemini thinks
         _ = _tts.WarmAsync(ct);
 
@@ -160,6 +171,7 @@ public sealed class AgentService
             else
                 reply = await GeminiAgentLoopAsync(userText, ct);
 
+            try { App.Services.Turn.MarkTextReady(); } catch { /* */ }
             if (ct.IsCancellationRequested) return;
             await SpeakReplyAsync(reply, ct);
         }

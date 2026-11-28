@@ -1,3 +1,4 @@
+using LiaDesktop;
 using System.Diagnostics;
 
 namespace LiaDesktop.Services;
@@ -60,6 +61,7 @@ public sealed class StreamingTtsService
 
         LastTextReadyMs = ElapsedMs();
         _log.Info($"t_text_ready={LastTextReadyMs}ms");
+        try { App.Services.Turn.MarkTextReady(); } catch { /* */ }
 
         var sentences = SentenceSplitter.Split(reply);
         if (sentences.Count == 0) return;
@@ -113,6 +115,7 @@ public sealed class StreamingTtsService
                 {
                     LastFirstAudioByteMs = item.FirstAudioMs;
                     _log.Info($"t_first_audio_byte={LastFirstAudioByteMs}ms");
+                    try { App.Services.Turn.MarkFirstAudio(); } catch { /* */ }
                 }
 
                 if (string.IsNullOrEmpty(item.Path) || !File.Exists(item.Path))
@@ -126,6 +129,7 @@ public sealed class StreamingTtsService
                 {
                     LastPlaybackStartMs = ElapsedMs();
                     _log.Info($"t_playback_start={LastPlaybackStartMs}ms");
+                    try { App.Services.Turn.MarkPlaybackStart(); } catch { /* */ }
                 }
 
                 _log.Info($"tts_play_seq={item.Idx} text={Truncate(item.Text, 60)}");

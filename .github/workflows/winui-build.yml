@@ -404,6 +404,9 @@ jobs:
             if ($txt -notmatch 'ltm_save: PASS') { throw "selftest missing ltm_save PASS" }
             if ($txt -notmatch 'ltm_recall_new_session: PASS') { throw "selftest missing ltm_recall_new_session PASS" }
             if ($txt -notmatch 'ltm_forget: PASS') { throw "selftest missing ltm_forget PASS" }
+            if ($txt -notmatch 'stt_accuracy: PASS') { throw "selftest missing stt_accuracy PASS" }
+            if ($txt -notmatch 'stt_accuracy: PASS.*mean_wer=') { throw "selftest stt_accuracy missing mean_wer=" }
+            if ($txt -notmatch 'frame_pacing: PASS') { throw "selftest missing frame_pacing PASS" }
             if ($txt -notmatch 'update_offline: PASS') { throw "selftest missing update_offline PASS" }
             if ($txt -notmatch 'update_sha_mismatch: PASS') { throw "selftest missing update_sha_mismatch PASS" }
             if ($txt -notmatch 'update_check: PASS') { throw "selftest missing update_check PASS" }
@@ -436,8 +439,11 @@ jobs:
             if ($txt -notmatch 'memory_persist: PASS') { throw "selftest missing memory_persist PASS" }
             if ($hasLive) {
               if ($txt -notmatch 'PASS vision_live') { throw "selftest missing vision_live PASS (live key present)" }
+              if ($txt -notmatch 'live_turn_latency: PASS') { throw "selftest missing live_turn_latency PASS (live key present)" }
+              if ($txt -notmatch 'live_turn_latency: PASS.*median=') { throw "selftest live_turn_latency missing median=" }
             } else {
               if ($txt -notmatch 'vision_live: SKIP') { Write-Warning "vision_live skipped (no key)" }
+              if ($txt -notmatch 'live_turn_latency: SKIP') { Write-Warning "live_turn_latency skipped (no key)" }
             }
             if ($txt -match 'operation was canceled') { throw "selftest reported canceled" }
             # sample_log must show wake DETECT lines
@@ -880,13 +886,13 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           NOTES=$(cat <<'EOF'
-          Lia Desktop **v0.7.7** — update_check полный кадр · отложенный auto-check
+          Lia Desktop **v0.7.7** — отзывчивость · плавность · слух · диагностика
 
-          - update_check.png / update_settings.png: полный HWND (PrintWindow), как layout-шоты — HUD + «Доступно обновление» / Настройки с версией, тогглом и «Проверить сейчас»; гейт проверяет bounds + пиксели/OCR
-          - Первая проверка GitHub Releases отложена на ~90 с после старта (не конкурирует с первым запросом); далее каждые 6 ч
-          - Установщик обновляет существующую установку без удаления (тот же AppId); настройки / memory.json / Vosk / логи сохраняются
-          - «Обновить» скачивает setup, сверяет SHA256, ставит тихо и перезапускает Лиа; голос «обнови себя» / «проверь обновления»
-          - Жёсткие гейты: update_upgrade_exists, update_check (+ notice/settings pixels), update_sha_mismatch, update_offline, update_e2e (+ все прежние)
+          - Медленные ответы: тайминги хода в журнал + perf.log; прогрев Edge/Vosk; автообновление не на старте (~90 с); гейт live_turn_latency (медиана 5 ходов ≤2500 мс speech_end→playback)
+          - Подвисания кругов/лица: телеметрия вне UI/render; Idle 30 fps на GPU (20 на WARP/батарея); Idle→Active мгновенно; гейт frame_pacing (20 с × 4 режима)
+          - Плохой слух: выбор микрофона; Vosk offline STT по умолчанию + Gemini запасной; гейт stt_accuracy (WER ≤15%)
+          - Настройки → Диагностика: тайминги/FPS + «Сохранить отчёт» (zip на рабочий стол)
+          - update_check.png / update_settings.png: полный HWND; все прежние гейты жёсткие
           EOF
           )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -919,13 +925,13 @@ jobs:
         run: |
           TAG=v0.7.7
           NOTES=$(cat <<'EOF'
-          Lia Desktop **v0.7.7** — update_check полный кадр · отложенный auto-check
+          Lia Desktop **v0.7.7** — отзывчивость · плавность · слух · диагностика
 
-          - update_check.png / update_settings.png: полный HWND (PrintWindow), как layout-шоты — HUD + «Доступно обновление» / Настройки с версией, тогглом и «Проверить сейчас»; гейт проверяет bounds + пиксели/OCR
-          - Первая проверка GitHub Releases отложена на ~90 с после старта (не конкурирует с первым запросом); далее каждые 6 ч
-          - Установщик обновляет существующую установку без удаления (тот же AppId); настройки / memory.json / Vosk / логи сохраняются
-          - «Обновить» скачивает setup, сверяет SHA256, ставит тихо и перезапускает Лиа; голос «обнови себя» / «проверь обновления»
-          - Жёсткие гейты: update_upgrade_exists, update_check (+ notice/settings pixels), update_sha_mismatch, update_offline, update_e2e (+ все прежние)
+          - Медленные ответы: тайминги хода в журнал + perf.log; прогрев Edge/Vosk; автообновление не на старте (~90 с); гейт live_turn_latency (медиана 5 ходов ≤2500 мс speech_end→playback)
+          - Подвисания кругов/лица: телеметрия вне UI/render; Idle 30 fps на GPU (20 на WARP/батарея); Idle→Active мгновенно; гейт frame_pacing (20 с × 4 режима)
+          - Плохой слух: выбор микрофона; Vosk offline STT по умолчанию + Gemini запасной; гейт stt_accuracy (WER ≤15%)
+          - Настройки → Диагностика: тайминги/FPS + «Сохранить отчёт» (zip на рабочий стол)
+          - update_check.png / update_settings.png: полный HWND; все прежние гейты жёсткие
           EOF
           )
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \

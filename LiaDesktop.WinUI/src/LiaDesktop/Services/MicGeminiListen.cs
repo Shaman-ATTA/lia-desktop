@@ -1,13 +1,12 @@
+using LiaDesktop;
 using System.Collections.Concurrent;
 using NAudio.Wave;
 
 namespace LiaDesktop.Services;
 
 /// <summary>
-/// Default-mic capture (WaveInEvent) + energy VAD → Gemini inline-audio transcription (ru).
-/// Used when Windows.Media.SpeechRecognition (ru-RU) is not installed.
+/// Mic capture (WaveInEvent) + energy VAD → offline Vosk full-vocab STT (default) → Gemini STT fallback.
 /// Injectable capture (selftest): set <see cref="UseInjectableCapture"/> and feed via <see cref="PushCapturePcm"/>.
-/// No-speech hard timeout → <see cref="TimedOut"/> (never hang forever).
 /// </summary>
 public sealed class MicGeminiListen : IDisposable
 {
@@ -21,24 +20,24 @@ public sealed class MicGeminiListen : IDisposable
     CancellationTokenSource? _session;
     Task? _pipeline;
     bool _armed;
+    Func<LiaConfig>? _cfg;
 
     public bool IsListening { get; private set; }
-
-    /// <summary>When true, StartAsync skips WaveIn — feed PCM via PushCapturePcm / MockCapturePull.</summary>
     public bool UseInjectableCapture { get; set; }
-
-    /// <summary>Optional pull (100ms cadence) when UseInjectableCapture; null = wait for PushCapturePcm.</summary>
     public Func<byte[]?>? MockCapturePull { get; set; }
 
+    /// <summary>Optional: prefer offline STT even when Gemini key present.</summary>
+    public bool PreferOfflineStt { get; set; } = true;
+
     public event Action<string>? FinalResult;
-
-    /// <summary>No speech within <see cref="NoSpeechTimeoutMs"/> — caller should return to ОЖИДАНИЕ.</summary>
     public event Action? TimedOut;
+    public event Action? SpeechEnded;
 
-    public MicGeminiListen(GeminiClient gemini, AppLog log)
+    public MicGeminiListen(GeminiClient gemini, AppLog log, Func<LiaConfig>? cfg = null)
     {
         _gemini = gemini;
         _log = log;
+        _cfg = cfg;
     }
 
     public async Task StartAsync()
@@ -56,7 +55,7 @@ public sealed class MicGeminiListen : IDisposable
 
         if (UseInjectableCapture || MockCapturePull != null)
         {
-            _log.Info("Микрофон: Gemini STT (injectable capture)…");
+            _log.Info("Микрофон: STT (injectable capture)…");
             _pipeline = Task.Run(() => PipelineAsync(ct), ct);
             if (MockCapturePull != null)
                 _ = Task.Run(() => PullLoopAsync(ct), ct);
@@ -64,18 +63,22 @@ public sealed class MicGeminiListen : IDisposable
             return;
         }
 
-        // WaveInEvent is in core NAudio.Wave (WasapiCapture needs NAudio.Wasapi pack).
         try
         {
+            var deviceNumber = ResolveWaveInDevice();
             _capture = new WaveInEvent
             {
+                DeviceNumber = deviceNumber,
                 WaveFormat = _format,
-                BufferMilliseconds = 50,
+                BufferMilliseconds = 40,
             };
             _capture.DataAvailable += OnData;
             _capture.RecordingStopped += (_, _) => { };
             _capture.StartRecording();
-            _log.Info("Микрофон: Gemini STT (WaveIn)…");
+            var name = deviceNumber >= 0 && deviceNumber < WaveIn.DeviceCount
+                ? WaveIn.GetCapabilities(deviceNumber).ProductName
+                : "default";
+            _log.Info($"Микрофон: WaveIn device={deviceNumber} «{name}» 16k mono…");
             _pipeline = Task.Run(() => PipelineAsync(ct), ct);
         }
         catch (Exception ex)
@@ -89,7 +92,44 @@ public sealed class MicGeminiListen : IDisposable
         await Task.CompletedTask;
     }
 
-    /// <summary>Inject 16 kHz mono PCM16 into the active session (selftest fake mic).</summary>
+    int ResolveWaveInDevice()
+    {
+        try
+        {
+            var id = _cfg?.Invoke().AudioInputDeviceId?.Trim() ?? "";
+            if (int.TryParse(id, out var n) && n >= 0 && n < WaveIn.DeviceCount)
+                return n;
+        }
+        catch { /* */ }
+        // Prefer first non-mapper device
+        try
+        {
+            for (var i = 0; i < WaveIn.DeviceCount; i++)
+            {
+                var c = WaveIn.GetCapabilities(i);
+                if (!c.ProductName.Contains("mapper", StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+        }
+        catch { /* */ }
+        return 0;
+    }
+
+    public static IReadOnlyList<(int Index, string Name)> ListCaptureDevices()
+    {
+        var list = new List<(int, string)>();
+        try
+        {
+            for (var i = 0; i < WaveIn.DeviceCount; i++)
+            {
+                var c = WaveIn.GetCapabilities(i);
+                list.Add((i, c.ProductName));
+            }
+        }
+        catch { /* */ }
+        return list;
+    }
+
     public void PushCapturePcm(byte[] pcm16le, int bytes = -1)
     {
         if (!_armed) return;
@@ -143,9 +183,12 @@ public sealed class MicGeminiListen : IDisposable
         var speechStarted = false;
         var silenceMs = 0;
         var speechMs = 0;
+        // Tuned: don't cut words (longer hangover), don't wait forever (cap silence)
         const int maxMs = 12000;
-        const int silenceEndMs = 900;
-        const int minSpeechMs = 350;
+        const int silenceEndMs = 700;   // was 900 — snappier end-of-speech
+        const int minSpeechMs = 280;
+        const float startRms = 0.015f;  // slightly more sensitive
+        const float silenceRms = 0.010f;
         var frameMsEst = 20;
         var timedOut = false;
 
@@ -156,18 +199,17 @@ public sealed class MicGeminiListen : IDisposable
             {
                 if (!_chunks.TryDequeue(out var chunk))
                 {
-                    await Task.Delay(30, ct);
-                    idleMs += 30;
+                    await Task.Delay(20, ct);
+                    idleMs += 20;
                     if (!speechStarted && idleMs >= NoSpeechTimeoutMs)
                     {
-                        // HARD timeout — never hang waiting for speech
                         _log.Info($"Микрофон: таймаут {NoSpeechTimeoutMs}ms без речи — возврат в ОЖИДАНИЕ.");
                         timedOut = true;
                         break;
                     }
                     if (speechStarted)
                     {
-                        silenceMs += 30;
+                        silenceMs += 20;
                         if (silenceMs >= silenceEndMs && speechMs >= minSpeechMs)
                             break;
                     }
@@ -179,7 +221,7 @@ public sealed class MicGeminiListen : IDisposable
 
                 if (!speechStarted)
                 {
-                    if (rms > 0.02)
+                    if (rms > startRms)
                     {
                         speechStarted = true;
                         idleMs = 0;
@@ -189,7 +231,6 @@ public sealed class MicGeminiListen : IDisposable
                     }
                     else
                     {
-                        // Quiet pre-roll still counts toward no-speech timeout
                         idleMs += frameMsEst;
                         if (idleMs >= NoSpeechTimeoutMs)
                         {
@@ -204,7 +245,7 @@ public sealed class MicGeminiListen : IDisposable
                 idleMs = 0;
                 pcm.Write(chunk);
                 speechMs += frameMsEst;
-                if (rms < 0.012) silenceMs += frameMsEst;
+                if (rms < silenceRms) silenceMs += frameMsEst;
                 else silenceMs = 0;
 
                 if (silenceMs >= silenceEndMs && speechMs >= minSpeechMs) break;
@@ -224,11 +265,47 @@ public sealed class MicGeminiListen : IDisposable
                 return;
             }
 
-            var wav = ToWav(pcm.ToArray(), _format!);
-            _log.Info("Микрофон: распознаю через Gemini…");
-            var text = await _gemini.TranscribeRuAsync(wav, ct);
+            // User stopped speaking — critical latency origin
+            try { App.Services.Turn.MarkSpeechEnd(); } catch { /* */ }
+            SpeechEnded?.Invoke();
+
+            var raw = pcm.ToArray();
+            var normalized = OfflineStt.NormalizePcm(raw);
+            string? text = null;
+            var engine = "";
+
+            var preferOffline = PreferOfflineStt;
+            try { preferOffline = _cfg?.Invoke().PreferOfflineStt ?? PreferOfflineStt; } catch { /* */ }
+
+            if (preferOffline)
+            {
+                try
+                {
+                    await OfflineStt.EnsureAsync(_log, ct);
+                    text = OfflineStt.RecognizePcm16k(normalized, _log);
+                    if (!string.IsNullOrWhiteSpace(text))
+                        engine = "vosk";
+                }
+                catch (Exception ex)
+                {
+                    _log.Info("offline_stt fail: " + ex.Message);
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                _log.Info("Микрофон: распознаю через Gemini…");
+                var wav = ToWav(normalized, _format!);
+                text = await _gemini.TranscribeRuAsync(wav, ct);
+                engine = "gemini";
+            }
+
             if (!string.IsNullOrWhiteSpace(text))
-                FinalResult?.Invoke(text.Trim());
+            {
+                var t = text.Trim();
+                try { App.Services.Turn.MarkSttDone(t, engine); } catch { /* */ }
+                FinalResult?.Invoke(t);
+            }
             else
                 _log.Info("Микрофон: пустая расшифровка.");
         }

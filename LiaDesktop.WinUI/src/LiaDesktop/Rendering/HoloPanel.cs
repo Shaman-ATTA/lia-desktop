@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using LiaDesktop.Services;
@@ -16,7 +17,7 @@ public sealed class HoloPanel : SwapChainPanel
     {
         /// <summary>No Tick/Present — minimized / occluded / screen locked.</summary>
         Paused = 0,
-        /// <summary>~20 fps — ОЖИДАНИЕ; same visuals as Active, cheaper Present/AA.</summary>
+        /// <summary>ОЖИДАНИЕ: ~30 fps hardware GPU, ~20 fps WARP/battery economy.</summary>
         Idle = 1,
         /// <summary>~60 fps — speaking or follow-up listening (lip sync unchanged).</summary>
         Active = 2,
@@ -35,9 +36,15 @@ public sealed class HoloPanel : SwapChainPanel
     double _pendingDipW, _pendingDipH;
     double? _virtualDipW, _virtualDipH;
     RenderPace _pace = RenderPace.Idle;
+    bool _forceEconomyIdle;
+    readonly ConcurrentQueue<double> _frameMs = new();
+    volatile bool _recordFrames;
+    int _frameCap = 0;
 
     public HoloRenderer Renderer => _renderer;
     public RenderPace Pace => _pace;
+    public double LastFrameMs { get; private set; }
+    public double TargetIntervalMs { get; private set; } = 33;
 
     /// <summary>Apply render throttle. Lip morphs still driven by TTS events while Active.</summary>
     public void SetRenderPace(RenderPace pace)
@@ -51,6 +58,20 @@ public sealed class HoloPanel : SwapChainPanel
         ApplyPaceToTimer();
     }
 
+    /// <summary>Selftest: force Idle economy path (WARP-like) regardless of adapter.</summary>
+    public void SetForceEconomyIdle(bool on) => _forceEconomyIdle = on;
+
+    /// <summary>Hardware GPU + AC power → 30 fps Idle (60 when GPU quiet); WARP/battery → 20 fps economy.</summary>
+    public bool UseIdleEconomy
+    {
+        get
+        {
+            if (_forceEconomyIdle) return true;
+            if (SystemTelemetry.IsOnBattery()) return true;
+            return _renderer.IsSoftwareAdapter;
+        }
+    }
+
     void ApplyPaceToTimer()
     {
         if (_timer == null) return;
@@ -59,22 +80,73 @@ public sealed class HoloPanel : SwapChainPanel
             case RenderPace.Paused:
                 _timer.Stop();
                 _renderer.EconomyMode = true;
+                TargetIntervalMs = 0;
                 break;
             case RenderPace.Idle:
-                _renderer.EconomyMode = true;
-                _renderer.PresentInterval = 3; // ~20Hz vsync cap
-                _timer.Interval = TimeSpan.FromMilliseconds(50);
+            {
+                var economy = UseIdleEconomy;
+                _renderer.EconomyMode = economy;
+                // Hardware Idle: 30 fps (interval 2); quiet GPU can go PresentInterval 1 via dynamic below.
+                // WARP/battery: ~20 fps economy (interval 3).
+                if (economy)
+                {
+                    _renderer.PresentInterval = 3;
+                    TargetIntervalMs = 50;
+                    _timer.Interval = TimeSpan.FromMilliseconds(50);
+                }
+                else
+                {
+                    // Hardware Idle: solid 30 fps (not 60 — keeps Idle→Active snappy and app_idle_cpu drop).
+                    _renderer.PresentInterval = 2;
+                    TargetIntervalMs = 33.3;
+                    _timer.Interval = TimeSpan.FromMilliseconds(33);
+                }
                 _renderer.MarkDirty();
                 if (!_timer.IsEnabled) _timer.Start();
                 break;
+            }
             case RenderPace.Active:
                 _renderer.EconomyMode = false;
                 _renderer.PresentInterval = 1;
+                TargetIntervalMs = 16.7;
                 _timer.Interval = TimeSpan.FromMilliseconds(16);
                 _renderer.MarkDirty();
                 if (!_timer.IsEnabled) _timer.Start();
                 break;
         }
+    }
+
+    /// <summary>Begin recording frame intervals (ms). Call <see cref="StopFrameRecording"/> after.</summary>
+    public void StartFrameRecording(int maxSamples = 2000)
+    {
+        while (_frameMs.TryDequeue(out _)) { }
+        _frameCap = maxSamples;
+        _recordFrames = true;
+    }
+
+    public FrameStatsSnapshot StopFrameRecording(string mode)
+    {
+        _recordFrames = false;
+        var list = new List<double>();
+        while (_frameMs.TryDequeue(out var v)) list.Add(v);
+        list.Sort();
+        double Pct(double p)
+        {
+            if (list.Count == 0) return 0;
+            var i = (int)Math.Clamp(Math.Round((list.Count - 1) * p), 0, list.Count - 1);
+            return list[i];
+        }
+        var hitches = list.Count(v => v > 100);
+        return new FrameStatsSnapshot
+        {
+            Mode = mode,
+            TargetMs = TargetIntervalMs,
+            Samples = list.Count,
+            P50 = Pct(0.50),
+            P99 = Pct(0.99),
+            Max = list.Count == 0 ? 0 : list[^1],
+            HitchesOver100 = hitches,
+        };
     }
 
     /// <summary>
@@ -157,6 +229,14 @@ public sealed class HoloPanel : SwapChainPanel
                     var now = DateTime.UtcNow;
                     var dt = (float)(now - _last).TotalSeconds;
                     _last = now;
+                    var frameMs = dt * 1000.0;
+                    LastFrameMs = frameMs;
+                    if (_recordFrames)
+                    {
+                        _frameMs.Enqueue(frameMs);
+                        while (_frameMs.Count > _frameCap && _frameMs.TryDequeue(out _)) { }
+                    }
+                    // Never do telemetry / network / STT here — Tick is UI+render only.
                     _renderer.Tick(Math.Clamp(dt, 0.001f, 0.1f));
                 }
                 catch (Exception ex)
@@ -169,7 +249,7 @@ public sealed class HoloPanel : SwapChainPanel
                 }
                 finally { ticking = false; }
             };
-            ApplyPaceToTimer(); // Idle ~20fps economy by default
+            ApplyPaceToTimer(); // Idle ~30 fps HW / ~20 economy
         }
         catch (Exception ex)
         {

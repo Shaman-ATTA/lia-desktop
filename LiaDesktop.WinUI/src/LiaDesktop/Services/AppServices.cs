@@ -19,9 +19,10 @@ public sealed class AppServices
     public WakeWordService Wake { get; private set; } = null!;
     public SystemTelemetry Telemetry { get; } = new();
     public UpdateService Updates { get; private set; } = null!;
+    public TurnPerf Turn { get; } = new();
     public LiaConfig Config { get; private set; } = new();
 
-    /// <summary>True when Windows ru-RU speech works; otherwise Gemini mic is the default.</summary>
+    /// <summary>True when Windows ru-RU speech works; otherwise offline Vosk / Gemini mic.</summary>
     public bool WindowsSpeechOk => Speech.IsAvailable;
 
     public void Bootstrap()
@@ -41,7 +42,8 @@ public sealed class AppServices
         BargeIn = new BargeInService(Gemini, Log, Audio);
         Memory = new ConversationMemory(Log);
         Agent = new AgentService(Gemini, Secrets, Log, Tools, Tts, BargeIn, Memory, LongTerm);
-        MicGemini = new MicGeminiListen(Gemini, Log);
+        MicGemini = new MicGeminiListen(Gemini, Log, () => Secrets.Load());
+        MicGemini.PreferOfflineStt = Config.PreferOfflineStt;
         Wake = new WakeWordService(Log);
         Wake.Enabled = Config.WakeWordEnabled;
         Wake.Sensitivity = Config.WakeWordSensitivity;
@@ -50,18 +52,34 @@ public sealed class AppServices
         BargeIn.PlaybackStopped += () => Wake.SetEchoGuard(false);
         Updates = new UpdateService(Log);
         try { Log.WriteStartupDiagnostics(this); } catch { /* */ }
-        _ = Gemini.EnsureModelAsync();
+        // Warm Edge TTS + Gemini model resolve at startup (never block UI)
+        _ = WarmStartupAsync();
         _ = InitSpeechAsync();
         _ = InitWakeAsync();
         if (!SelfTestRunner.IsSelfTest)
+        {
+            Telemetry.StartBackgroundSampling(TimeSpan.FromSeconds(2.5));
             Updates.StartPeriodicChecks(() => Secrets.Load().AutoCheckUpdates);
+        }
+    }
+
+    async Task WarmStartupAsync()
+    {
+        try { await Gemini.EnsureModelAsync(); } catch { /* */ }
+        try { await Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
+        if (Config.PreferOfflineStt || Config.WakeWordEnabled)
+        {
+            try { await OfflineStt.EnsureAsync(Log); } catch { /* */ }
+        }
     }
 
     async Task InitSpeechAsync()
     {
         await Speech.InitAsync();
         if (!Speech.IsAvailable)
-            Log.Info("Windows Speech (ru-RU) недоступен — микрофон через Gemini STT.");
+            Log.Info("Windows Speech (ru-RU) недоступен — STT: Vosk offline → Gemini fallback.");
+        else
+            Log.Info("Windows Speech (ru-RU) доступен; follow-up предпочитает Vosk/Gemini при необходимости.");
     }
 
     async Task InitWakeAsync()
@@ -104,6 +122,7 @@ public sealed class AppServices
         try { BargeIn.AbortPlayback(); } catch { /* */ }
         try { await MicGemini.StopAsync(); } catch { /* */ }
         try { Updates.Dispose(); } catch { /* */ }
+        try { Telemetry.Dispose(); } catch { /* */ }
         Wake.Dispose();
         BargeIn.Dispose();
         Audio.Dispose();

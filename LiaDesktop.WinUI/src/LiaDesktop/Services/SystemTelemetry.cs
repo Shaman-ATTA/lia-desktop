@@ -30,6 +30,34 @@ public sealed class SystemTelemetry
     public double LiaCpuPct => _liaCpuPct;
     public double LiaRamMb { get; private set; }
 
+    CancellationTokenSource? _bgCts;
+    readonly object _bgGate = new();
+
+    /// <summary>PDH/WMI-ish work off the UI + render threads — HUD only reads cached properties.</summary>
+    public void StartBackgroundSampling(TimeSpan? period = null)
+    {
+        period ??= TimeSpan.FromSeconds(2);
+        StopBackgroundSampling();
+        var cts = new CancellationTokenSource();
+        _bgCts = cts;
+        _ = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                try { Sample(); }
+                catch { /* */ }
+                try { await Task.Delay(period.Value, cts.Token); }
+                catch { return; }
+            }
+        }, cts.Token);
+    }
+
+    public void StopBackgroundSampling()
+    {
+        try { _bgCts?.Cancel(); } catch { /* */ }
+        _bgCts = null;
+    }
+
     public void Sample()
     {
         SampleCpu();
@@ -39,6 +67,31 @@ public sealed class SystemTelemetry
         SampleGpuPdh();
         _ = SamplePingAsync();
     }
+
+    public static bool IsOnBattery()
+    {
+        try
+        {
+            GetSystemPowerStatus(out var st);
+            // ACLineStatus: 0 = offline (battery), 1 = online, 255 = unknown
+            return st.ACLineStatus == 0;
+        }
+        catch { return false; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SYSTEM_POWER_STATUS
+    {
+        public byte ACLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag;
+        public int BatteryLifeTime;
+        public int BatteryFullLifeTime;
+    }
+
+    [DllImport("kernel32.dll")]
+    static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS sps);
 
     void SampleCpu()
     {
@@ -218,6 +271,7 @@ public sealed class SystemTelemetry
 
     public void Dispose()
     {
+        StopBackgroundSampling();
         if (_gpuQuery != IntPtr.Zero)
         {
             PdhCloseQuery(_gpuQuery);

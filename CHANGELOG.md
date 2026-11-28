@@ -1,11 +1,12 @@
 # Changelog
 
-## v0.7.7 — update_check full window · deferred auto-check
+## v0.7.7 — field report: latency · frame pacing · STT · диагностика
 
-- **update_check proof:** full HWND `PrintWindow` composite (same path as layout shots) — HUD + «Доступно обновление» with «Обновить»/«Позже» visible; gate asserts element visible, non-zero bounds, `noticed=True`, plus `tools/check_update_notice.py` pixel/(optional OCR). Artifact `update_check.png`.
-- **update_settings.png:** Settings overlay with current version, auto-check toggle, «Проверить сейчас»; `tools/check_update_settings.py` hard-gated.
-- **Latency:** first GitHub Releases check deferred ~90s after start (selftest still skips the loop); update_* gates run after live Gemini so installer/HTTP work does not contend with `t_text_ready` / `t_playback_start`. Live latency variance remains Gemini/network-dominated when keys are present.
-- Prior hard gates unchanged. Head / materials / lip sync untouched.
+- **Responsiveness:** per-turn marks (wake / speech_end / STT / first token / text_ready / first TTS / playback) → journal + `perf.log`. First GitHub update check deferred ~90s; telemetry off UI/render threads; Edge+Vosk warm at startup. Gate `live_turn_latency`: 5 live turns, median speech_end→playback ≤2500ms.
+- **Animation:** Idle 30 fps on hardware GPU (20 fps economy on WARP/battery); Idle→Active instant on wake/speech; PDH/telemetry never on render Tick. Gate `frame_pacing`: 20s Idle/Listening/Thinking/Speaking — fail hitch >100ms or p99 >2× target.
+- **Hearing:** mic device picker; 16 kHz capture + AGC; Vosk full-vocab offline STT default, Gemini fallback; VAD tuned. Gate `stt_accuracy`: 20 RU phrases × 2 voices + noise/quiet, mean WER ≤15%.
+- **Диагностика:** Settings show last-turn timings + FPS; «Сохранить отчёт» → Desktop zip (logs, perf.log, sanitized settings, hardware).
+- Also: full-window `update_check.png` / `update_settings.png` proof (from prior 0.7.7 WIP). Head / materials / lip sync untouched.
 
 
 ## v0.7.6 — обновление на месте

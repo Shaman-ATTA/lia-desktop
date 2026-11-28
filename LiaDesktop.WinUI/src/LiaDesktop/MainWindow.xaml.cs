@@ -373,6 +373,7 @@ public sealed partial class MainWindow : Window
 
         DispatcherQueue.TryEnqueue(async () =>
         {
+            try { _s.Turn.MarkWake(); } catch { /* */ }
             Holo.Renderer.TriggerWakePulse();
             _listening = true;
             Holo.Renderer.SetListening(true);
@@ -382,31 +383,36 @@ public sealed partial class MainWindow : Window
             Subtitle.Text = string.IsNullOrWhiteSpace(command)
                 ? "Лиа · слушаю…"
                 : $"Лиа · {command}";
+            // Idle → Active must be instant on wake (no economy linger).
+            Holo.SetRenderPace(HoloPanel.RenderPace.Active);
             RefreshRenderPace();
 
             // Inline only for real commands — ignore ASR crumbs after wake («лет», «ли»)
             if (WakeText.IsLikelyInlineCommand(command))
             {
-                // One breath: «Лиа, открой блокнот» → NewRequest with command text
                 CommandBox.Text = command;
                 await SendAsync();
                 return;
             }
 
-            // Wake only — capture following utterance.
-            // Prefer MicGemini when injectable (selftest e2e) or Windows STT unavailable.
+            // Wake follow-up: Vosk offline STT (default) via MicGemini pipeline; Windows Speech optional.
             try
             {
                 var forceMic = SelfTestRunner.EnableWakeFollowUp
                                || _s.MicGemini.UseInjectableCapture
-                               || _s.MicGemini.MockCapturePull != null;
-                if (forceMic || !_s.WindowsSpeechOk)
+                               || _s.MicGemini.MockCapturePull != null
+                               || _s.Secrets.Load().PreferOfflineStt
+                               || !_s.WindowsSpeechOk;
+                if (forceMic)
                 {
-                    // Selftest mock Gemini accepts any key; production needs a real one.
                     var key = _s.Secrets.Load().ApiKey;
-                    if (string.IsNullOrWhiteSpace(key) && !SelfTestRunner.EnableWakeFollowUp)
+                    // Offline STT needs no key; Gemini fallback does.
+                    if (string.IsNullOrWhiteSpace(key)
+                        && !SelfTestRunner.EnableWakeFollowUp
+                        && !_s.Secrets.Load().PreferOfflineStt
+                        && !VoskModelStore.IsReady())
                     {
-                        _s.Log.Info("wake follow-up: нет ключа Gemini для MicGemini");
+                        _s.Log.Info("wake follow-up: нет STT (ни Vosk, ни ключ Gemini)");
                         OnMicGeminiTimedOut();
                         return;
                     }
@@ -674,8 +680,9 @@ public sealed partial class MainWindow : Window
         var now = DateTime.Now;
         SysLine.Text = $"{now:yyyy.MM.dd}  {now:HH:mm:ss}  СВЯЗЬ ОК";
         var model = ModelLabel();
-        try { _s.Telemetry.Sample(); } catch { /* */ }
+        // Telemetry sampled on a background thread — never PDH/WMI on UI/render.
         var tel = _s.Telemetry;
+        try { Holo.Renderer.LastGpuHintPct = tel.GpuPct; } catch { /* */ }
         _cpu = tel.SystemCpuPct;
         if (tel.PingMs >= 0) _pingMs = tel.PingMs;
         LinkLine.Text = $"СВЯЗЬ  ОК · {_pingMs} мс";
@@ -687,8 +694,11 @@ public sealed partial class MainWindow : Window
         if (_micUnavailable && !_speaking && !_listening)
             VoiceLine.Text = "ГОЛОС  МИК НЕДОСТ.";
         var fps = Holo.Pace == HoloPanel.RenderPace.Active ? 60
-            : Holo.Pace == HoloPanel.RenderPace.Idle ? 20 : 0;
+            : Holo.Pace == HoloPanel.RenderPace.Idle
+                ? (Holo.UseIdleEconomy ? 20 : 30)
+                : 0;
         SysPanel.Text = $"ВРЕМЯ  {now:HH:mm:ss}\nДАТА   {now:yyyy.MM.dd}\nМОДЕЛЬ {model}\nКАДРЫ  {fps} · DX11";
+        try { RefreshDiagPanel(); } catch { /* */ }
         if (ModelLine.Text is null || !ModelLine.Text.Contains(model, StringComparison.Ordinal))
             ModelLine.Text = $"МОДЕЛЬ {model}";
 
@@ -1359,17 +1369,14 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        // Default: Windows STT when available; else Gemini mic (WASAPI + VAD).
-        if (_s.WindowsSpeechOk)
+        // Prefer offline Vosk STT (MicGemini pipeline); Windows Speech optional; Gemini fallback.
+        var cfg = _s.Secrets.Load();
+        var useOffline = cfg.PreferOfflineStt || !_s.WindowsSpeechOk;
+        if (useOffline)
         {
-            await _s.Speech.StartAsync();
-        }
-        else
-        {
-            var cfg = _s.Secrets.Load();
-            if (string.IsNullOrWhiteSpace(cfg.ApiKey))
+            if (string.IsNullOrWhiteSpace(cfg.ApiKey) && !VoskModelStore.IsReady())
             {
-                _s.Log.Info("Распознавание речи Windows недоступно — нужен ключ Gemini для микрофона, или введите текст.");
+                _s.Log.Info("STT: нужен Vosk или ключ Gemini — или введите текст.");
                 CommandBox.Focus(FocusState.Programmatic);
                 return;
             }
@@ -1380,9 +1387,14 @@ public sealed partial class MainWindow : Window
                 return;
             }
         }
+        else
+        {
+            await _s.Speech.StartAsync();
+        }
         _micUnavailable = false;
         _listening = true;
         Holo.Renderer.SetListening(true);
+        Holo.SetRenderPace(HoloPanel.RenderPace.Active);
         MicGlyph.Text = "■";
         VoiceLine.Text = "ГОЛОС  СЛУШАЮ";
         StatusCaption.Text = "СЛУШАЮ";
@@ -1449,6 +1461,7 @@ public sealed partial class MainWindow : Window
         WakeSensSlider.Value = Math.Clamp(cfg.WakeWordSensitivity, 0.1, 0.9);
         ConfirmDestructiveBox.IsChecked = cfg.ConfirmDestructiveActions;
         AutoUpdateBox.IsChecked = cfg.AutoCheckUpdates;
+        PreferOfflineSttBox.IsChecked = cfg.PreferOfflineStt;
         UpdateVersionLine.Text = $"Текущая версия — {AppVersion.Display}";
         UpdateCheckHint.Text = "";
         ModelBox.Items.Clear();
@@ -1458,6 +1471,8 @@ public sealed partial class MainWindow : Window
             ModelBox.SelectedIndex = 0;
         }
         FillAudioOutBox(cfg.AudioOutputDeviceId);
+        FillAudioInBox(cfg.AudioInputDeviceId);
+        RefreshDiagPanel();
         RefreshMemoryFactsBox();
         SettingsOverlay.Visibility = Visibility.Visible;
         if (cfg.Provider != "ollama" && !string.IsNullOrEmpty(cfg.ApiKey))
@@ -1478,6 +1493,50 @@ public sealed partial class MainWindow : Window
                 sel = i;
         }
         AudioOutBox.SelectedIndex = sel;
+    }
+
+    void FillAudioInBox(string selectedId)
+    {
+        AudioInBox.Items.Clear();
+        var devices = MicGeminiListen.ListCaptureDevices();
+        var sel = 0;
+        AudioInBox.Items.Add(new AudioDeviceItem("", "По умолчанию"));
+        for (var i = 0; i < devices.Count; i++)
+        {
+            var (idx, name) = devices[i];
+            var id = idx.ToString();
+            AudioInBox.Items.Add(new AudioDeviceItem(id, $"{idx}: {name}"));
+            if (!string.IsNullOrEmpty(selectedId) &&
+                string.Equals(id, selectedId, StringComparison.OrdinalIgnoreCase))
+                sel = i + 1;
+        }
+        AudioInBox.SelectedIndex = sel;
+    }
+
+    void RefreshDiagPanel()
+    {
+        var t = _s.Turn;
+        DiagTimingsLine.Text =
+            $"Последний ход: speech→play={t.SpeechEndToPlaybackMs} мс · STT={t.SttDoneMs} · LLM={t.TextReadyMs} · TTS={t.FirstAudioMs} ({t.SttEngine})";
+        var fps = Holo.Pace == HoloPanel.RenderPace.Active ? 60
+            : Holo.Pace == HoloPanel.RenderPace.Idle ? (Holo.UseIdleEconomy ? 20 : 30) : 0;
+        DiagFpsLine.Text =
+            $"Кадры: ~{fps} fps ({Holo.Pace}) · последний интервал {Holo.LastFrameMs:0.0} мс · GPU={(Holo.Renderer.IsSoftwareAdapter ? "WARP/soft" : "HW")}";
+    }
+
+    void DiagSaveReport_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var path = DiagReport.WriteDesktopZip(_s, _s.Turn, null);
+            Subtitle.Text = "Отчёт → " + Path.GetFileName(path);
+            _s.Log.Info("диагностика сохранена: " + path);
+        }
+        catch (Exception ex)
+        {
+            _s.Log.Error("Диагностика", ex.Message);
+            Subtitle.Text = "Не удалось сохранить отчёт";
+        }
     }
 
     sealed record AudioDeviceItem(string Id, string Name)
@@ -1570,10 +1629,14 @@ public sealed partial class MainWindow : Window
         cfg.VisionModel = cfg.Model;
         if (AudioOutBox.SelectedItem is AudioDeviceItem a)
             cfg.AudioOutputDeviceId = a.Id ?? "";
+        if (AudioInBox.SelectedItem is AudioDeviceItem mic)
+            cfg.AudioInputDeviceId = mic.Id ?? "";
         cfg.WakeWordEnabled = WakeWordBox.IsChecked == true;
         cfg.WakeWordSensitivity = (float)WakeSensSlider.Value;
         cfg.ConfirmDestructiveActions = ConfirmDestructiveBox.IsChecked == true;
         cfg.AutoCheckUpdates = AutoUpdateBox.IsChecked == true;
+        cfg.PreferOfflineStt = PreferOfflineSttBox.IsChecked == true;
+        _s.MicGemini.PreferOfflineStt = cfg.PreferOfflineStt;
         _s.BargeIn.SetPreferredOutputDevice(cfg.AudioOutputDeviceId);
         _s.Secrets.Save(cfg);
         _s.ApplyWakeSettings(cfg);

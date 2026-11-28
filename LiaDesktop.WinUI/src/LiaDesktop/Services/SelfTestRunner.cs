@@ -146,6 +146,16 @@ public static partial class SelfTestRunner
             failed += await RunMemoryGatesAsync(services, baseUrl, L);
             Checkpoint("after_memory");
 
+            // Offline STT accuracy (no network) before live — uses Vosk + Edge/SAPI synth
+            Checkpoint("stt_accuracy");
+            failed += await GateSttAccuracyAsync(services, L);
+            Checkpoint("after_stt_accuracy");
+
+            // Frame pacing with wake/telemetry pressure (no Gemini required)
+            Checkpoint("frame_pacing");
+            failed += await GateFramePacingAsync(services, L);
+            Checkpoint("after_frame_pacing");
+
             // Live Gemini BEFORE update_* so installer downloads don't contend with t_text_ready
             if (!string.IsNullOrWhiteSpace(liveKey))
             {
@@ -154,11 +164,15 @@ public static partial class SelfTestRunner
                 if (liveFail != 0)
                     L("FAIL live: at least one real model must answer (flash-lite-latest preferred)");
                 failed += await RunVisionLiveAsync(services, liveKey!, L);
+                Checkpoint("live_turn_latency");
+                failed += await GateLiveTurnLatencyAsync(services, liveKey!, L);
+                Checkpoint("after_live_turn_latency");
             }
             else
             {
                 L("SKIP live: GEMINI_API_KEY absent");
                 L("vision_live: SKIP (no GEMINI_API_KEY)");
+                L("live_turn_latency: SKIP (no GEMINI_API_KEY)");
             }
             Checkpoint("after_live");
 

@@ -14,6 +14,8 @@ public sealed class LiaConfig
     public string TtsVoice { get; set; } = "SvetlanaNeural";
     /// <summary>Empty = system default multimedia render. Else MMDevice.ID.</summary>
     public string AudioOutputDeviceId { get; set; } = "";
+    /// <summary>WaveIn device number as string, or empty for default.</summary>
+    public string AudioInputDeviceId { get; set; } = "";
     public string WorkspacePath { get; set; } = "";
     /// <summary>Offline wake word «Лиа» (Vosk). Default ON.</summary>
     public bool WakeWordEnabled { get; set; } = true;
@@ -23,6 +25,8 @@ public sealed class LiaConfig
     public bool ConfirmDestructiveActions { get; set; } = true;
     /// <summary>Check GitHub Releases for updates on startup / every 6h. Default ON.</summary>
     public bool AutoCheckUpdates { get; set; } = true;
+    /// <summary>Prefer Vosk full-vocab offline STT; Gemini STT is fallback. Default ON.</summary>
+    public bool PreferOfflineStt { get; set; } = true;
 }
 
 public sealed class SecretsStore
