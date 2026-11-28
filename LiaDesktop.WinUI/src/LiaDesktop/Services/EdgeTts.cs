@@ -141,8 +141,8 @@ public sealed class EdgeTts
                 try
                 {
                     // Defer: fast Edge usually lands first byte before this; skip backup then.
-                    try { await Task.Delay(400, backupCt); }
-                    catch (OperationCanceledException) { return ((string?)null, (int)readySw.ElapsedMilliseconds); }
+                    // Uncancellable delay — speak CTS must not abort the backup prep.
+                    await Task.Delay(400);
                     if (Volatile.Read(ref edgeGotFirstByte) != 0)
                         return ((string?)null, (int)readySw.ElapsedMilliseconds);
 
@@ -165,6 +165,7 @@ public sealed class EdgeTts
                 return ((string?)null, (int)readySw.ElapsedMilliseconds);
             });
         }
+        _ = backupCt; // speak CT still cancels Edge; backup is independent
 
         string? edgePath = null;
         if (!DisableWebSocket)
@@ -220,7 +221,6 @@ public sealed class EdgeTts
                 {
                     if (SelfTestSynthDelayMs > 0)
                         await Task.Delay(SelfTestSynthDelayMs, ct);
-                    // First-byte mark = when backup was ready (parallel), not when Edge gave up.
                     LastFirstByteMs = sapiReadyMs;
                     if (LastConnectMs < 0) LastConnectMs = LastFirstByteMs;
                     onFirstAudioByte?.Invoke(new FileInfo(sapiPath).Length);
@@ -238,6 +238,36 @@ public sealed class EdgeTts
                 last = ex;
                 _log.Info($"TTS SAPI backup: {OneLine(ex.Message)}");
                 AppLog.WriteCrash("tts-sapi-backup", ex);
+            }
+        }
+
+        // 2b) Parallel backup missed — sequential offline synth (still only after Edge deadline).
+        if (!DisableSapi)
+        {
+            try
+            {
+                var seqSw = System.Diagnostics.Stopwatch.StartNew();
+                var wav = await ViaSapiAsync(text, ct);
+                if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out var sapiOk))
+                {
+                    if (SelfTestSynthDelayMs > 0)
+                        await Task.Delay(SelfTestSynthDelayMs, ct);
+                    LastFirstByteMs = (int)seqSw.ElapsedMilliseconds;
+                    if (LastConnectMs < 0) LastConnectMs = LastFirstByteMs;
+                    onFirstAudioByte?.Invoke(new FileInfo(wav).Length);
+                    LastPathChosen = "sapi";
+                    _log.Info(
+                        $"tts_path_chosen=sapi voice={LastVoiceName} ({sapiOk}) " +
+                        $"(sequential after Edge miss; parallel backup empty) " +
+                        $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms");
+                    return wav;
+                }
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                _log.Info($"TTS SAPI sequential: {OneLine(ex.Message)}");
+                AppLog.WriteCrash("tts-sapi-seq", ex);
             }
         }
 
