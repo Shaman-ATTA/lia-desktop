@@ -10,7 +10,8 @@ public sealed class SherpaStt : IDisposable
 {
     readonly object _gate = new();
     OfflineRecognizer? _rec;
-    VadModelConfig? _vadCfg;
+    VadModelConfig _vadCfg;
+    bool _vadCfgReady;
     AppLog? _log;
     bool _ready;
 
@@ -25,26 +26,42 @@ public sealed class SherpaStt : IDisposable
             if (_ready && _rec != null) return;
             try { _rec?.Dispose(); } catch { /* */ }
 
-            var cfg = new OfflineRecognizerConfig();
-            cfg.ModelConfig.NeMoCtc.Model = SherpaModelStore.ModelPath();
-            cfg.ModelConfig.Tokens = SherpaModelStore.TokensPath();
-            cfg.ModelConfig.NumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 2);
-            cfg.ModelConfig.Provider = "cpu";
-            cfg.ModelConfig.Debug = 0;
-            cfg.DecodingMethod = "greedy_search";
+            // OfflineRecognizerConfig / OfflineModelConfig / NeMoCtc are structs —
+            // build via nested object initializers (field assignment).
+            var cfg = new OfflineRecognizerConfig
+            {
+                DecodingMethod = "greedy_search",
+                ModelConfig = new OfflineModelConfig
+                {
+                    Tokens = SherpaModelStore.TokensPath(),
+                    NumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 2),
+                    Provider = "cpu",
+                    Debug = 0,
+                    NeMoCtc = new OfflineNemoEncDecCtcModelConfig
+                    {
+                        Model = SherpaModelStore.ModelPath(),
+                    },
+                },
+            };
             _rec = new OfflineRecognizer(cfg);
 
-            _vadCfg = new VadModelConfig();
-            _vadCfg.SileroVad.Model = SherpaModelStore.SileroVadPath();
-            _vadCfg.SileroVad.Threshold = 0.45f;
-            _vadCfg.SileroVad.MinSilenceDuration = 0.55f;
-            _vadCfg.SileroVad.MinSpeechDuration = 0.25f;
-            _vadCfg.SileroVad.MaxSpeechDuration = 12.0f;
-            _vadCfg.SileroVad.WindowSize = 512;
-            _vadCfg.SampleRate = 16000;
-            _vadCfg.NumThreads = 1;
-            _vadCfg.Provider = "cpu";
-            _vadCfg.Debug = 0;
+            _vadCfg = new VadModelConfig
+            {
+                SileroVad = new SileroVadModelConfig
+                {
+                    Model = SherpaModelStore.SileroVadPath(),
+                    Threshold = 0.45f,
+                    MinSilenceDuration = 0.55f,
+                    MinSpeechDuration = 0.25f,
+                    MaxSpeechDuration = 12.0f,
+                    WindowSize = 512,
+                },
+                SampleRate = 16000,
+                NumThreads = 1,
+                Provider = "cpu",
+                Debug = 0,
+            };
+            _vadCfgReady = true;
             _ready = true;
             log.Info("sherpa_stt: GigaAM v3 + Silero VAD ready");
         }
@@ -52,7 +69,7 @@ public sealed class SherpaStt : IDisposable
 
     public VoiceActivityDetector CreateVad(float bufferSizeInSeconds = 60f)
     {
-        if (_vadCfg == null) throw new InvalidOperationException("sherpa not ready");
+        if (!_vadCfgReady) throw new InvalidOperationException("sherpa not ready");
         return new VoiceActivityDetector(_vadCfg, bufferSizeInSeconds);
     }
 
@@ -97,7 +114,7 @@ public sealed class SherpaStt : IDisposable
         try
         {
             using var vad = CreateVad();
-            var win = _vadCfg!.SileroVad.WindowSize;
+            var win = _vadCfg.SileroVad.WindowSize;
             if (win <= 0) win = 512;
             var frame = new float[win];
             for (var i = 0; i + win <= samples16k.Length; i += win)
@@ -131,6 +148,7 @@ public sealed class SherpaStt : IDisposable
             try { _rec?.Dispose(); } catch { /* */ }
             _rec = null;
             _ready = false;
+            _vadCfgReady = false;
         }
     }
 }
