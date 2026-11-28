@@ -118,31 +118,29 @@ public sealed class EdgeTts
         Exception? last = null;
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
-        // Parallel SAPI backup file — synthesized early, but only PLAYED if Edge misses
-        // first audio by SapiPlayIfNoEdgeFirstByteMs. Neural Edge remains the normal voice.
-        CancellationTokenSource? sapiCts = null;
+        // Parallel SAPI backup — WinRT only (no STA). Never cancel mid-synth (that fail-fasted
+        // CI with 0xC0000409). If Edge wins we discard the file; we only PLAY backup when
+        // Edge misses first audio by SapiPlayIfNoEdgeFirstByteMs.
         Task<(string? Path, int ReadyMs)>? sapiBackupTask = null;
         if (!DisableSapi)
         {
-            sapiCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var token = sapiCts.Token;
+            var backupText = text;
             sapiBackupTask = Task.Run(async () =>
             {
                 var readySw = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    var wav = await ViaSapiAsync(text, token);
+                    var wav = await SpeakWinRtToWavAsync(backupText, CancellationToken.None);
                     if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out _))
                         return (wav, (int)readySw.ElapsedMilliseconds);
                     try { if (wav != null) File.Delete(wav); } catch { /* */ }
                 }
-                catch (OperationCanceledException) { /* Edge won */ }
                 catch (Exception ex)
                 {
                     _log.Info("tts sapi-backup synth: " + OneLine(ex.Message));
                 }
                 return ((string?)null, (int)readySw.ElapsedMilliseconds);
-            }, CancellationToken.None);
+            });
         }
 
         string? edgePath = null;
@@ -161,12 +159,23 @@ public sealed class EdgeTts
             }
         }
 
-        // 1) Edge first byte by deadline → PLAY neural (discard SAPI backup file).
+        // 1) Edge first byte by deadline → PLAY neural (discard SAPI backup file async).
         if (edgePath != null
             && LastFirstByteMs >= 0
             && LastFirstByteMs <= SapiPlayIfNoEdgeFirstByteMs)
         {
-            try { sapiCts?.Cancel(); } catch { /* */ }
+            if (sapiBackupTask != null)
+            {
+                _ = sapiBackupTask.ContinueWith(t =>
+                {
+                    try
+                    {
+                        var (p, _) = t.Result;
+                        if (p != null) File.Delete(p);
+                    }
+                    catch { /* */ }
+                }, TaskContinuationOptions.None);
+            }
             if (SelfTestSynthDelayMs > 0)
                 await Task.Delay(SelfTestSynthDelayMs, ct);
             LastPathChosen = "edge-ws";
@@ -212,11 +221,22 @@ public sealed class EdgeTts
         // 3) Late Edge file still beats silence (neural), if hedge returned audio after deadline.
         if (edgePath != null)
         {
-            try { sapiCts?.Cancel(); } catch { /* */ }
+            if (sapiBackupTask != null)
+            {
+                _ = sapiBackupTask.ContinueWith(t =>
+                {
+                    try
+                    {
+                        var (p, _) = t.Result;
+                        if (p != null) File.Delete(p);
+                    }
+                    catch { /* */ }
+                }, TaskContinuationOptions.None);
+            }
             LastPathChosen = "edge-ws";
             LastVoiceName = VoiceOverride ?? Voice;
             _log.Info(
-                $"tts_path_chosen=edge-ws voice={LastVoiceName} (late Edge, no SAPI backup) " +
+                $"tts_path_chosen=edge-ws voice={LastVoiceName} (late Edge, no SAPI backup play) " +
                 $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms");
             return edgePath;
         }
