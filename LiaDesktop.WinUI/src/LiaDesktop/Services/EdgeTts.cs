@@ -53,10 +53,10 @@ public sealed class EdgeTts
     /// <summary>Hedge: start a second Edge request if first byte is late.</summary>
     public const int HedgeFirstByteMs = 700;
 
-    /// <summary>No Edge first byte by this deadline → start SAPI in parallel (Edge keeps racing).</summary>
-    public const int SapiFallbackFirstByteMs = 1000;
-    /// <summary>Hard cap for hedged Edge + optional SAPI race.</summary>
-    public const int HedgeHardTimeoutMs = 8000;
+    /// <summary>Hard cap for sequential Edge hedge (SAPI runs after, uncancellable mid-Speak).</summary>
+    public const int HedgeHardTimeoutMs = 2800;
+    /// <summary>ConnectAsync / warm handoff budget before the attempt is abandoned.</summary>
+    public const int EdgeConnectTimeoutMs = 2000;
 
     readonly AppLog _log;
     static readonly HttpClient DateProbe = new() { Timeout = TimeSpan.FromSeconds(8) };
@@ -130,9 +130,8 @@ public sealed class EdgeTts
                         $"tts_path_chosen={LastPathChosen} voice={LastVoiceName} " +
                         $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms " +
                         $"file={Path.GetFileName(edgePath)}");
-                    // Keep-alive: refill warm socket for the next sentence/turn
-                    if (LastPathChosen == "edge-ws")
-                        _ = WarmAsync(CancellationToken.None);
+                    // Warm is awaited by the caller / next Speak — do not fire-and-forget
+                    // (racing Warm + Speak on _wsGate caused CI Edge stalls).
                     return edgePath;
                 }
             }
@@ -183,9 +182,9 @@ public sealed class EdgeTts
     }
 
     /// <summary>
-    /// Edge WS with keep-alive warm socket, hedged second connect @ 700ms,
-    /// and a parallel SAPI race if no first byte by <see cref="SapiFallbackFirstByteMs"/>.
-    /// Edge is never cancelled for SAPI — dead SAPI on CI must not kill a slow Edge win.
+    /// Sequential Edge hedge: attempt A (warm); if no first byte by 700ms cancel A and
+    /// start attempt B (cold). One WS at a time — parallel hedges rate-limited Edge on CI.
+    /// SAPI is NOT raced here (cancelling mid-System.Speech wedges the STA forever).
     /// </summary>
     async Task<string?> SpeakEdgeHedgedAsync(
         string text, CancellationToken ct, Action<long>? onFirstAudioByte)
@@ -212,59 +211,26 @@ public sealed class EdgeTts
                 LastConnectMs = (int)sw.ElapsedMilliseconds;
         }
 
-        async Task<(string? Path, Exception? Err, string Kind)> RunEdgeAsync(bool useWarm, CancellationToken token)
+        async Task<(string? Path, Exception? Err)> RunEdgeAsync(bool useWarm, CancellationToken token)
         {
             var outPath = Path.Combine(Path.GetTempPath(), $"lia-tts-{Guid.NewGuid():N}.mp3");
             try
             {
                 await ViaWebSocketAsync(text, outPath, token, NoteFirst, NoteConnect, useWarm);
                 if (TtsAudioGate.TryValidate(outPath, out _, out _, out _))
-                    return (outPath, null, "edge");
+                    return (outPath, null);
                 try { File.Delete(outPath); } catch { /* */ }
-                return (null, new InvalidOperationException("edge audio gate fail"), "edge");
+                return (null, new InvalidOperationException("edge audio gate fail"));
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 try { if (File.Exists(outPath)) File.Delete(outPath); } catch { /* */ }
-                return (null, null, "edge");
+                return (null, null);
             }
             catch (Exception ex)
             {
                 try { if (File.Exists(outPath)) File.Delete(outPath); } catch { /* */ }
-                return (null, ex, "edge");
-            }
-        }
-
-        async Task<(string? Path, Exception? Err, string Kind)> RunSapiRaceAsync(CancellationToken token)
-        {
-            try
-            {
-                var swS = System.Diagnostics.Stopwatch.StartNew();
-                var wav = await ViaSapiAsync(text, token);
-                if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out _))
-                {
-                    lock (firstByteLock)
-                    {
-                        if (!firstByte)
-                        {
-                            firstByte = true;
-                            LastFirstByteMs = (int)sw.ElapsedMilliseconds;
-                            if (LastConnectMs < 0) LastConnectMs = LastFirstByteMs;
-                        }
-                    }
-                    try { onFirstAudioByte?.Invoke(new FileInfo(wav).Length); } catch { /* */ }
-                    _log.Info($"edge-tts: SAPI race won in {swS.ElapsedMilliseconds}ms (edge still pending)");
-                    return (wav, null, "sapi");
-                }
-                return (null, null, "sapi");
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                return (null, null, "sapi");
-            }
-            catch (Exception ex)
-            {
-                return (null, ex, "sapi");
+                return (null, ex);
             }
         }
 
@@ -274,89 +240,35 @@ public sealed class EdgeTts
         try { await Task.WhenAny(taskA, Task.Delay(HedgeFirstByteMs, overall.Token)); }
         catch (OperationCanceledException) { /* */ }
 
-        Task<(string? Path, Exception? Err, string Kind)>? taskB = null;
-        CancellationTokenSource? ctsB = null;
-        if (!firstByte && !taskA.IsCompleted)
+        if (firstByte || taskA.IsCompleted)
         {
-            _log.Info($"edge-tts: hedge @ {HedgeFirstByteMs}ms (no first byte yet)");
-            ctsB = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
-            taskB = RunEdgeAsync(useWarm: false, ctsB.Token);
+            var (p0, e0) = await taskA;
+            if (p0 != null) return p0;
+            if (e0 != null && overall.IsCancellationRequested) throw e0;
+            // A finished with no audio — fall through to B if budget remains
         }
-
-        Task<(string? Path, Exception? Err, string Kind)>? taskS = null;
-        CancellationTokenSource? ctsS = null;
-        var sapiStarted = false;
-
-        string? winner = null;
-        var winnerKind = "none";
-        Exception? lastErr = null;
-        while (winner == null && !overall.IsCancellationRequested)
+        else
         {
-            var elapsed = (int)sw.ElapsedMilliseconds;
-            if (!sapiStarted && !firstByte && !DisableSapi && elapsed >= SapiFallbackFirstByteMs)
-            {
-                sapiStarted = true;
-                _log.Info($"edge-tts: SAPI race @ {SapiFallbackFirstByteMs}ms (Edge still running)");
-                ctsS = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
-                taskS = RunSapiRaceAsync(ctsS.Token);
-            }
-
-            if (elapsed >= HedgeHardTimeoutMs)
-            {
-                _log.Info($"edge-tts: hard timeout {HedgeHardTimeoutMs}ms");
-                break;
-            }
-
-            var wait = new List<Task> { taskA };
-            if (taskB != null) wait.Add(taskB);
-            if (taskS != null) wait.Add(taskS);
-            var nextDeadline = !sapiStarted && !DisableSapi
-                ? SapiFallbackFirstByteMs
-                : HedgeHardTimeoutMs;
-            wait.Add(Task.Delay(Math.Max(50, nextDeadline - elapsed + 50), CancellationToken.None));
-
-            try { await Task.WhenAny(wait); }
-            catch { /* */ }
-
-            bool Take((string? Path, Exception? Err, string Kind) r, CancellationTokenSource? cancelPeer1, CancellationTokenSource? cancelPeer2)
-            {
-                if (r.Err != null) lastErr = r.Err;
-                if (r.Path == null) return false;
-                winner = r.Path;
-                winnerKind = r.Kind;
-                try { cancelPeer1?.Cancel(); } catch { /* */ }
-                try { cancelPeer2?.Cancel(); } catch { /* */ }
-                return true;
-            }
-
-            if (taskA.IsCompleted && Take(await taskA, ctsB, ctsS)) break;
-            if (taskB is { IsCompleted: true } && Take(await taskB, ctsA, ctsS)) break;
-            if (taskS is { IsCompleted: true } && Take(await taskS, ctsA, ctsB)) break;
-
-            var edgeDone = taskA.IsCompleted && (taskB == null || taskB.IsCompleted);
-            var sapiDone = taskS == null || taskS.IsCompleted;
-            if (edgeDone && sapiDone && winner == null)
-            {
-                if (lastErr != null && taskS == null) throw lastErr;
-                break;
-            }
-        }
-
-        if (winner == null)
-        {
+            _log.Info($"edge-tts: sequential hedge @ {HedgeFirstByteMs}ms — cancel A, start B");
             try { ctsA.Cancel(); } catch { /* */ }
-            try { ctsB?.Cancel(); } catch { /* */ }
-            try { ctsS?.Cancel(); } catch { /* */ }
+            try { await taskA; } catch { /* */ }
+        }
+
+        if (overall.IsCancellationRequested || firstByte)
+        {
+            if (taskA.IsCompleted)
+            {
+                var (pDone, _) = await taskA;
+                if (pDone != null) return pDone;
+            }
             return null;
         }
 
-        if (winnerKind == "sapi")
-        {
-            // SpeakToFile will set LastPathChosen=sapi if we returned null from hedge…
-            // Return path; caller currently always tags edge-ws. Tag via LastPathChosen here.
-            LastPathChosen = "sapi";
-        }
-        return winner;
+        using var ctsB = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
+        var (pB, eB) = await RunEdgeAsync(useWarm: false, ctsB.Token);
+        if (pB != null) return pB;
+        if (eB != null) throw eB;
+        return null;
     }
 
     /// <summary>WebSocket-only path for CI gate (no SAPI).</summary>
@@ -431,7 +343,8 @@ public sealed class EdgeTts
         }
 
         using var link = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        link.CancelAfter(TimeSpan.FromSeconds(45));
+        // Whole attempt budget comes from hedge CTS; keep a safety cap for orphaned receives.
+        link.CancelAfter(TimeSpan.FromSeconds(12));
 
         ClientWebSocket ws;
         await _wsGate.WaitAsync(link.Token);
@@ -446,9 +359,11 @@ public sealed class EdgeTts
             else
             {
                 if (useWarm) DisposeWarm_NoLock();
-                var conn = await ConnectWsAsync(link.Token);
+                using var connCts = CancellationTokenSource.CreateLinkedTokenSource(link.Token);
+                connCts.CancelAfter(EdgeConnectTimeoutMs);
+                var conn = await ConnectWsAsync(connCts.Token);
                 ws = conn.Ws;
-                await SendSpeechConfigAsync(ws, link.Token);
+                await SendSpeechConfigAsync(ws, connCts.Token);
                 onConnected?.Invoke();
             }
         }
@@ -668,15 +583,20 @@ public sealed class EdgeTts
 
     // One persistent STA thread — spawning a new STA per Speak wedged System.Speech/COM
     // on CI after a handful of calls (render_role onward saw "missing file").
-    static readonly BlockingCollection<(Func<string> Work, TaskCompletionSource<string> Tcs)> SapiStaQueue = new();
+    // If a Speak is abandoned via WaitAsync cancel, the old thread may stay stuck inside
+    // Speak(); we rotate to a fresh queue+thread so later SAPI calls can proceed.
+    static BlockingCollection<(Func<string> Work, TaskCompletionSource<string> Tcs)> SapiStaQueue = new();
     static int _sapiStaStarted;
+    static int _sapiStaGeneration;
 
     static void EnsureSapiSta()
     {
         if (Interlocked.CompareExchange(ref _sapiStaStarted, 1, 0) != 0) return;
+        var gen = Volatile.Read(ref _sapiStaGeneration);
+        var queue = SapiStaQueue;
         var th = new Thread(() =>
         {
-            foreach (var item in SapiStaQueue.GetConsumingEnumerable())
+            foreach (var item in queue.GetConsumingEnumerable())
             {
                 try { item.Tcs.TrySetResult(item.Work()); }
                 catch (Exception ex) { item.Tcs.TrySetException(ex); }
@@ -684,13 +604,29 @@ public sealed class EdgeTts
         })
         {
             IsBackground = true,
-            Name = "lia-sapi-sta",
+            Name = $"lia-sapi-sta-{gen}",
         };
         th.SetApartmentState(ApartmentState.STA);
         th.Start();
     }
 
-    static Task<string> RunStaAsync(Func<string> work, CancellationToken ct)
+    static void RotateSapiSta(string reason)
+    {
+        try
+        {
+            var old = Interlocked.Exchange(
+                ref SapiStaQueue,
+                new BlockingCollection<(Func<string> Work, TaskCompletionSource<string> Tcs)>());
+            try { old.CompleteAdding(); } catch { /* */ }
+            Interlocked.Increment(ref _sapiStaGeneration);
+            Interlocked.Exchange(ref _sapiStaStarted, 0);
+            AppLog.WriteCrash("tts-sapi-sta", $"rotate ({reason}) gen={_sapiStaGeneration}");
+        }
+        catch { /* */ }
+        EnsureSapiSta();
+    }
+
+    static async Task<string> RunStaAsync(Func<string> work, CancellationToken ct)
     {
         EnsureSapiSta();
         var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -701,8 +637,19 @@ public sealed class EdgeTts
         catch (OperationCanceledException)
         {
             tcs.TrySetCanceled(ct);
+            return await tcs.Task;
         }
-        return tcs.Task.WaitAsync(ct);
+
+        try
+        {
+            return await tcs.Task.WaitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // Abandon wedged Speak on the old STA; next call gets a fresh thread.
+            RotateSapiSta("WaitAsync canceled — likely wedged System.Speech");
+            throw;
+        }
     }
 
     static string SpeakSystemSpeechToWav(string text, out string? voiceName)

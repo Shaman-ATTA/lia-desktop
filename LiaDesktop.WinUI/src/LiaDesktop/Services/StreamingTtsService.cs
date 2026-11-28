@@ -118,17 +118,17 @@ public sealed class StreamingTtsService
                 if (i + 1 < sentences.Count) _ = EnsureSynth(i + 1); // prefetch next
 
                 var item = await EnsureSynth(i);
-                if (i == 0)
-                {
-                    LastFirstAudioByteMs = item.FirstAudioMs;
-                    _log.Info($"t_first_audio_byte={LastFirstAudioByteMs}ms");
-                    try { App.Services.Turn.MarkFirstAudio(); } catch { /* */ }
-                }
-
                 if (string.IsNullOrEmpty(item.Path) || !File.Exists(item.Path))
                 {
                     _log.Info($"tts_pipeline: skip empty sentence[{item.Idx}]");
                     continue;
+                }
+
+                if (i == 0 && item.FirstAudioMs >= 0)
+                {
+                    LastFirstAudioByteMs = item.FirstAudioMs;
+                    _log.Info($"t_first_audio_byte={LastFirstAudioByteMs}ms");
+                    try { App.Services.Turn.MarkFirstAudio(); } catch { /* */ }
                 }
 
                 SpeakFile?.Invoke(item.Path);

@@ -123,8 +123,14 @@ public static partial class SelfTestRunner
                 }
                 samples.Add(ms);
                 LogTurn(i, ms);
-                await Task.Delay(1200);
-                try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
+                // Pace Edge: CI rate-limits when turns are back-to-back with warm+hedge.
+                await Task.Delay(ms < 0 ? 2500 : 1500);
+                try
+                {
+                    using var warmCts = new CancellationTokenSource(1500);
+                    await s.Tts.WarmAsync(warmCts.Token);
+                }
+                catch { /* */ }
             }
 
             var sorted = samples.OrderBy(x => x).ToList();
