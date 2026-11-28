@@ -947,7 +947,7 @@ jobs:
           NOTES=$(cat <<'EOF'
           Lia Desktop **v0.7.8** — TTS tail latency · Settings update notice · GigaAM
 
-          - TTS: keep-alive Edge WS + hedge @700ms + SAPI race (Edge not cancelled); marks t_text_ready/t_tts_connect/t_first_byte/t_playback_start/engine
+          - TTS: keep-alive Edge WS + sequential hedge @700ms (one socket) + SAPI after Edge; marks t_text_ready/t_tts_connect/t_first_byte/t_playback_start/engine
           - live_turn_latency: 10 turns, median≤2500ms AND max≤3500ms (stricter); frame_pacing hard (remesure does not soften Speaking hitch)
           - Update banner hidden while Settings open (inline notice); update_settings asserts «Текущая версия» not occluded
           - GigaAM/Silero/RNNoise pipeline retained; all prior gates hard
@@ -985,7 +985,7 @@ jobs:
           NOTES=$(cat <<'EOF'
           Lia Desktop **v0.7.8** — TTS tail latency · Settings update notice · GigaAM
 
-          - TTS: keep-alive Edge WS + hedge @700ms + SAPI race (Edge not cancelled); marks t_text_ready/t_tts_connect/t_first_byte/t_playback_start/engine
+          - TTS: keep-alive Edge WS + sequential hedge @700ms (one socket) + SAPI after Edge; marks t_text_ready/t_tts_connect/t_first_byte/t_playback_start/engine
           - live_turn_latency: 10 turns, median≤2500ms AND max≤3500ms (stricter); frame_pacing hard (remesure does not soften Speaking hitch)
           - Update banner hidden while Settings open (inline notice); update_settings asserts «Текущая версия» not occluded
           - GigaAM/Silero/RNNoise pipeline retained; all prior gates hard
