@@ -121,7 +121,7 @@ public sealed class AgentService
     /// <summary>True if the last turn spoke the hardcoded empty-reply fallback phrase.</summary>
     public bool LastUsedEmptyReplyFallback { get; private set; }
 
-    public const string EmptyReplyFallbackPhrase = "Хорошо.";
+    public const string EmptyReplyFallbackPhrase = "Не получилось ответить, повтори, пожалуйста.";
 
     public static bool IsStopPhrase(string text) => StopRe.IsMatch(text);
     public static bool IsClearMemoryPhrase(string text) => ClearMemRe.IsMatch(text?.Trim() ?? "");

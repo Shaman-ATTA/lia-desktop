@@ -68,8 +68,8 @@ public sealed class StreamingTtsService
         var sentences = SentenceSplitter.Split(reply);
         if (sentences.Count == 0)
         {
-            _log.Info("tts_pipeline: empty reply after split — synth «Хорошо.»");
-            sentences = ["Хорошо."];
+            _log.Info($"tts_pipeline: empty reply after split — synth «{AgentService.EmptyReplyFallbackPhrase}»");
+            sentences = [AgentService.EmptyReplyFallbackPhrase];
         }
 
         _log.Info($"tts_pipeline: {sentences.Count} sentence(s)");
