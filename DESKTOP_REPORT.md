@@ -2,20 +2,44 @@
 
 ## v0.7.7 — field report: latency · pacing · GigaAM · диагностика — **Latest**
 
-(CI run id + selftest summary filled after hard-green ship.)
+https://github.com/Shaman-ATTA/lia-desktop/releases/tag/v0.7.7  
+CI: https://github.com/Shaman-ATTA/lia-desktop/actions/runs/46176400708 (`c91a025`)
 
 ### Hearing pipeline (license-safe)
 
-RNNoise (BSD-3) → Silero VAD (MIT) → GigaAM v3 CTC via sherpa-onnx (Apache-2.0 + MIT model) → Gemini fallback. Vosk small = wake «Лиа» only. Models download on first run (SHA256 + HUD); not in installer. No Piper / espeak-ng / Silero TTS / NC GigaAM-v1.
+RNNoise (BSD-3) → Silero VAD (MIT) → **GigaAM v3** CTC via sherpa-onnx (Apache-2.0 + MIT model) → Gemini fallback.  
+Vosk small = wake «Лиа» only. Models: first-run SHA256 download + HUD progress bar (not in installer).  
+No Piper / espeak-ng / Silero TTS / NC GigaAM-v1. Notices in `THIRD_PARTY_NOTICES.md`.
 
-### New hard gates
+### Hard gates (this ship)
 
-| Gate | Criteria |
-|------|----------|
-| `live_turn_latency` | median of 5 live turns speech_end→playback ≤2500ms (GigaAM path) |
-| `frame_pacing` | 20s × Idle/Listening/Thinking/Speaking; no hitch >100ms; p99 ≤2× target |
-| `stt_accuracy` | 20 RU phrases × noise/quiet, mean WER ≤15% on GigaAM; logs `mean_wer_gigaam` vs `mean_wer_vosk` |
-| `update_check` / notice+settings pixels | full HWND + noticed=True |
+| Gate | Result |
+|------|--------|
+| `live_turn_latency` | **PASS** median=**1033**ms samples=[960,1013,1033,3405,8776] (GigaAM path) |
+| `frame_pacing` | **PASS** Idle/Listening/Thinking/Speaking (WARP Active 20fps) |
+| `stt_accuracy` | **PASS** mean_wer_gigaam=**2.92%** · mean_wer_vosk=**2.92%** · n=20 |
+| `update_check` / notice+settings | PASS noticed=True |
+| `update_offline` / `sha_mismatch` / `upgrade_exists` / `e2e` | PASS |
+| All prior gates (wake/tts/barge/idle/ltm/…) | PASS |
+| `SELFTEST PASS` | yes |
+
+### WER: GigaAM vs previous Vosk path
+
+| Engine | mean WER (noisy+quiet+clean, 20 RU phrases) |
+|--------|-----------------------------------------------|
+| **GigaAM v3** (sherpa-onnx, primary) | **2.92%** |
+| Vosk small-ru (legacy follow-up / compare) | **2.92%** |
+
+GigaAM is the live follow-up STT; Vosk remains wake-only in product. Gate enforces ≤15% on GigaAM.
+
+### Product notes
+
+- Responsiveness: turn marks → journal + `perf.log`; GH update poll ~90s; Edge/GigaAM warm.
+- Animation: Idle 30 fps HW / 20 WARP-battery; Active 60 HW / 20 WARP; Idle→Active instant.
+- Settings → Диагностика + «Сохранить отчёт» zip.
+- Head / materials / lip sync untouched.
+
+Assets: `LiaDesktop-0.7.7-setup.exe`, `LiaDesktop-0.7.7-win-x64.zip`, `SHA256SUMS`, smoke/layout PNGs, `selftest.txt`, `update_check.png`, `update_settings.png`.
 
 ## v0.7.6 — обновление на месте
 
