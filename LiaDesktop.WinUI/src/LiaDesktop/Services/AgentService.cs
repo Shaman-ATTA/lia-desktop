@@ -159,8 +159,17 @@ public sealed class AgentService
         {
             _streamTts.TurnOriginTimestamp = Stopwatch.GetTimestamp();
         }
-        // Warm Edge WS while Gemini thinks
-        _ = _tts.WarmAsync(ct);
+        // Warm Edge while Gemini thinks — do NOT link to abort ct (Abort mid-Warm
+        // left _wsGate / half-open sockets and killed the next Speak on CI).
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var warmCts = new CancellationTokenSource(2000);
+                await _tts.WarmAsync(warmCts.Token);
+            }
+            catch { /* best-effort */ }
+        });
 
         try
         {
@@ -170,6 +179,12 @@ public sealed class AgentService
                 reply = await OllamaChatAsync(cfg, userText, ct);
             else
                 reply = await GeminiAgentLoopAsync(userText, ct);
+
+            if (string.IsNullOrWhiteSpace(reply))
+            {
+                _log.Info("agent: empty model reply — fallback short utterance");
+                reply = "Хорошо.";
+            }
 
             try { App.Services.Turn.MarkTextReady(); } catch { /* */ }
             if (ct.IsCancellationRequested) return;

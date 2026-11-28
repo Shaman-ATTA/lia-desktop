@@ -56,6 +56,7 @@ public sealed class StreamingTtsService
         var ct = pipeCts.Token;
         lock (_gate) _playedOrder.Clear();
         LastTextReadyMs = LastTtsConnectMs = LastFirstAudioByteMs = LastPlaybackStartMs = LastFullSynthMs = -1;
+        try { _tts.LastPathChosen = "none"; } catch { /* */ }
 
         var origin = TurnOriginTimestamp > 0 ? TurnOriginTimestamp : Stopwatch.GetTimestamp();
         int ElapsedMs() => (int)Stopwatch.GetElapsedTime(origin).TotalMilliseconds;
@@ -65,7 +66,11 @@ public sealed class StreamingTtsService
         try { App.Services.Turn.MarkTextReady(); } catch { /* */ }
 
         var sentences = SentenceSplitter.Split(reply);
-        if (sentences.Count == 0) return;
+        if (sentences.Count == 0)
+        {
+            _log.Info("tts_pipeline: empty reply after split — synth «Хорошо.»");
+            sentences = ["Хорошо."];
+        }
 
         _log.Info($"tts_pipeline: {sentences.Count} sentence(s)");
         try

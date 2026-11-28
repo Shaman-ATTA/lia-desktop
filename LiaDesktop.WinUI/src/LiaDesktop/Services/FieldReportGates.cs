@@ -60,23 +60,30 @@ public static partial class SelfTestRunner
                 "ответь одним словом есть",
             };
 
+            try { EdgeTts.RotateSapiSta("live_turn_start"); } catch { /* */ }
+
             // Warm one throwaway turn so Edge WS + Gemini are hot before the measured set
             try
             {
                 s.Agent.Abort();
                 s.Agent.Memory.Clear();
                 await s.Agent.RunAsync("скажи ок");
-                await Task.Delay(400);
-                try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
+                await Task.Delay(800);
+                try
+                {
+                    using var warmCts = new CancellationTokenSource(2000);
+                    await s.Tts.WarmAsync(warmCts.Token);
+                }
+                catch { /* */ }
             }
             catch (Exception ex) { L($"live_turn_latency: warm warn {ex.Message}"); }
 
             void LogTurn(int i, int playbackMs)
             {
-                var engine = s.Tts.LastPathChosen is "edge-ws" or "sapi"
+                // Don't report a stale engine when this turn never played.
+                var engine = playbackMs >= 0 && s.Tts.LastPathChosen is "edge-ws" or "sapi"
                     ? s.Tts.LastPathChosen
-                    : (string.IsNullOrEmpty(s.Tts.LastPathChosen) ? "none" : s.Tts.LastPathChosen);
-                // Prefer Turn marks; fall back to StreamingTts wall clocks (same speech_end origin).
+                    : (playbackMs < 0 ? "none" : s.Tts.LastPathChosen);
                 var tText = s.Turn.TextReadyMs >= 0 ? s.Turn.TextReadyMs : s.Agent.StreamTts.LastTextReadyMs;
                 var tConn = s.Turn.TtsConnectMs;
                 var tByte = s.Turn.FirstAudioMs;
@@ -124,10 +131,10 @@ public static partial class SelfTestRunner
                 samples.Add(ms);
                 LogTurn(i, ms);
                 // Pace Edge: CI rate-limits when turns are back-to-back with warm+hedge.
-                await Task.Delay(ms < 0 ? 2500 : 1500);
+                await Task.Delay(ms < 0 || ms > 2500 ? 3000 : 1800);
                 try
                 {
-                    using var warmCts = new CancellationTokenSource(1500);
+                    using var warmCts = new CancellationTokenSource(2000);
                     await s.Tts.WarmAsync(warmCts.Token);
                 }
                 catch { /* */ }

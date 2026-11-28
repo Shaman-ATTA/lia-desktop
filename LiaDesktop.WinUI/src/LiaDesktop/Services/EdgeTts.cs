@@ -39,7 +39,7 @@ public sealed class EdgeTts
     public static bool SelfTestOfflineAbruptClose { get; set; }
 
     /// <summary>Last successful synthesis backend: edge-ws | sapi | none.</summary>
-    public string LastPathChosen { get; private set; } = "none";
+    public string LastPathChosen { get; set; } = "none";
 
     /// <summary>Speak start → WS connected (ms). -1 if unused.</summary>
     public int LastConnectMs { get; private set; } = -1;
@@ -148,6 +148,8 @@ public sealed class EdgeTts
         {
             try
             {
+                // Fresh STA — prior cancelled Speaks may have wedged the old thread
+                RotateSapiSta("pre-fallback");
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var wav = await ViaSapiAsync(text, ct);
                 if (wav != null)
@@ -172,6 +174,43 @@ public sealed class EdgeTts
                 last = ex;
                 _log.Info($"TTS SAPI: {OneLine(ex.Message)}");
                 AppLog.WriteCrash("tts-sapi", ex);
+            }
+        }
+
+        // One cold Edge retry after a short cool-down (CI rate-limit recovery)
+        if (!DisableWebSocket)
+        {
+            try
+            {
+                await Task.Delay(500, ct);
+                Stop();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var outPath = Path.Combine(Path.GetTempPath(), $"lia-tts-retry-{Guid.NewGuid():N}.mp3");
+                using var retryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                retryCts.CancelAfter(2500);
+                await ViaWebSocketAsync(
+                    text, outPath, retryCts.Token,
+                    n =>
+                    {
+                        if (LastFirstByteMs < 0) LastFirstByteMs = (int)sw.ElapsedMilliseconds;
+                        onFirstAudioByte?.Invoke(n);
+                    },
+                    () => { if (LastConnectMs < 0) LastConnectMs = (int)sw.ElapsedMilliseconds; },
+                    useWarm: false);
+                if (TtsAudioGate.TryValidate(outPath, out _, out _, out _))
+                {
+                    LastPathChosen = "edge-ws";
+                    LastVoiceName = VoiceOverride ?? Voice;
+                    _log.Info(
+                        $"tts_path_chosen=edge-ws (cool-down retry) voice={LastVoiceName} " +
+                        $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms");
+                    return outPath;
+                }
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                _log.Info("edge-tts cool-down retry: " + OneLine(ex.Message));
             }
         }
 
@@ -610,7 +649,7 @@ public sealed class EdgeTts
         th.Start();
     }
 
-    static void RotateSapiSta(string reason)
+    public static void RotateSapiSta(string reason)
     {
         try
         {
