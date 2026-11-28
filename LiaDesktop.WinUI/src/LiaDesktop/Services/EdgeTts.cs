@@ -134,7 +134,6 @@ public sealed class EdgeTts
         if (!DisableSapi)
         {
             var backupText = text;
-            var backupCt = ct;
             sapiBackupTask = Task.Run(async () =>
             {
                 var readySw = System.Diagnostics.Stopwatch.StartNew();
@@ -165,7 +164,6 @@ public sealed class EdgeTts
                 return ((string?)null, (int)readySw.ElapsedMilliseconds);
             });
         }
-        _ = backupCt; // speak CT still cancels Edge; backup is independent
 
         string? edgePath = null;
         if (!DisableWebSocket)
