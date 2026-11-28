@@ -148,8 +148,6 @@ public sealed class EdgeTts
         {
             try
             {
-                // Fresh STA — prior cancelled Speaks may have wedged the old thread
-                RotateSapiSta("pre-fallback");
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var wav = await ViaSapiAsync(text, ct);
                 if (wav != null)
@@ -252,9 +250,20 @@ public sealed class EdgeTts
             if (e0 != null && overall.IsCancellationRequested) throw e0;
             // A finished with no audio — fall through to B if budget remains
         }
+        else if (LastConnectMs >= 0)
+        {
+            // Connected but first byte late — keep A (cancelling a live socket caused CI misses).
+            _log.Info(
+                $"edge-tts: connected @{LastConnectMs}ms, waiting for first byte " +
+                $"(no cancel/hedge B until {HedgeHardTimeoutMs}ms)");
+            var (pKeep, eKeep) = await taskA;
+            if (pKeep != null) return pKeep;
+            if (eKeep != null) throw eKeep;
+            return null;
+        }
         else
         {
-            _log.Info($"edge-tts: sequential hedge @ {HedgeFirstByteMs}ms — cancel A, start B");
+            _log.Info($"edge-tts: sequential hedge @ {HedgeFirstByteMs}ms — no connect yet, cancel A, start B");
             try { ctsA.Cancel(); } catch { /* */ }
             try { await taskA; } catch { /* */ }
         }
@@ -517,9 +526,27 @@ public sealed class EdgeTts
 
     async Task<string?> ViaSapiAsync(string text, CancellationToken ct)
     {
-        // Offline stack (in order). System.Speech/COM need STA. WinRT Size-only reads
-        // previously produced 46B header-only WAVs — we drain the stream in chunks.
+        // Offline stack: WinRT first (no STA — survives cancelled System.Speech wedges on CI),
+        // then System.Speech / COM on the persistent STA. Drain WinRT streams in chunks.
         var errors = new List<string>();
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            var path = await SpeakWinRtToWavAsync(text, ct);
+            if (path != null)
+            {
+                if (string.IsNullOrEmpty(LastVoiceName))
+                    LastVoiceName = "WinRT.SpeechSynthesizer";
+                return path;
+            }
+            errors.Add("WinRT: null");
+        }
+        catch (Exception ex)
+        {
+            errors.Add("WinRT: " + OneLine(ex.Message));
+            AppLog.WriteCrash("tts-winrt", ex);
+        }
 
         try
         {
@@ -569,21 +596,8 @@ public sealed class EdgeTts
             AppLog.WriteCrash("tts-com-sapi", ex);
         }
 
-        try
-        {
-            ct.ThrowIfCancellationRequested();
-            var path = await SpeakWinRtToWavAsync(text, ct);
-            if (path != null && string.IsNullOrEmpty(LastVoiceName))
-                LastVoiceName = "WinRT.SpeechSynthesizer";
-            return path;
-        }
-        catch (Exception ex)
-        {
-            errors.Add("WinRT: " + OneLine(ex.Message));
-            AppLog.WriteCrash("tts-winrt", ex);
-            _log.Error("TTS SAPI unavailable", string.Join(" | ", errors));
-            return null;
-        }
+        _log.Error("TTS SAPI unavailable", string.Join(" | ", errors));
+        return null;
     }
 
     // One persistent STA thread — spawning a new STA per Speak wedged System.Speech/COM
