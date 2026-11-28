@@ -106,10 +106,21 @@ public sealed class HoloPanel : SwapChainPanel
                 break;
             }
             case RenderPace.Active:
-                _renderer.EconomyMode = false;
-                _renderer.PresentInterval = 1;
-                TargetIntervalMs = 16.7;
-                _timer.Interval = TimeSpan.FromMilliseconds(16);
+                // Hardware: ~60 fps. WARP/battery: ~30 fps (CI Basic Render cannot sustain 60).
+                if (UseIdleEconomy)
+                {
+                    _renderer.EconomyMode = false; // still full-quality draw, just lower Present rate
+                    _renderer.PresentInterval = 2;
+                    TargetIntervalMs = 33.3;
+                    _timer.Interval = TimeSpan.FromMilliseconds(33);
+                }
+                else
+                {
+                    _renderer.EconomyMode = false;
+                    _renderer.PresentInterval = 1;
+                    TargetIntervalMs = 16.7;
+                    _timer.Interval = TimeSpan.FromMilliseconds(16);
+                }
                 _renderer.MarkDirty();
                 if (!_timer.IsEnabled) _timer.Start();
                 break;

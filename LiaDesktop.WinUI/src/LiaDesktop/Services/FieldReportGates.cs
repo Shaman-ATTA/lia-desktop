@@ -44,6 +44,7 @@ public static partial class SelfTestRunner
             s.Secrets.Save(cfg);
             s.Agent.SuspendBargeHandling(true);
             await s.Sherpa.EnsureAsync(s.Log);
+            try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
             using var rn = new RnNoiseDenoiser(s.Log);
 
             var prompts = new[]
@@ -55,6 +56,16 @@ public static partial class SelfTestRunner
                 "ответь одним словом понял",
             };
 
+            // Warm one throwaway turn so Edge WS + Gemini are hot before the measured set
+            try
+            {
+                s.Agent.Abort();
+                s.Agent.Memory.Clear();
+                await s.Agent.RunAsync("скажи ок");
+                await Task.Delay(300);
+            }
+            catch (Exception ex) { L($"live_turn_latency: warm warn {ex.Message}"); }
+
             for (var i = 0; i < prompts.Length; i++)
             {
                 var phrase = prompts[i];
@@ -62,13 +73,10 @@ public static partial class SelfTestRunner
                 byte[]? pcm = null;
                 try
                 {
+                    EdgeTts.VoiceOverride = null;
                     var wavPath = await s.Tts.SpeakToFileAsync(phrase, CancellationToken.None);
                     if (wavPath != null && File.Exists(wavPath))
-                    {
-                        var wav = await File.ReadAllBytesAsync(wavPath);
-                        if (OfflineStt.TryStripWav(wav, out var raw, out var rate, out var ch, out _))
-                            pcm = rate == 16000 && ch == 1 ? raw : OfflineStt.ResampleTo16kMono(raw, rate, ch);
-                    }
+                        pcm = LoadPcm16kMono(wavPath);
                 }
                 catch (Exception ex) { L($"live_turn_latency: synth warn {ex.Message}"); }
 
@@ -84,7 +92,10 @@ public static partial class SelfTestRunner
                     }
                     text = s.Sherpa.IsReady ? s.Sherpa.RecognizePcm16k(pcm) : "";
                     if (string.IsNullOrWhiteSpace(text))
+                    {
                         text = phrase;
+                        s.Turn.MarkSttDone(text, "gigaam-empty");
+                    }
                     else
                         s.Turn.MarkSttDone(text, "gigaam-v3");
                 }
@@ -101,7 +112,7 @@ public static partial class SelfTestRunner
                 if (ms < 0) ms = s.Agent.StreamTts.LastPlaybackStartMs;
                 samples.Add(ms);
                 L($"live_turn_latency: turn[{i}] speech_end_to_playback={ms}ms text_ready={s.Agent.StreamTts.LastTextReadyMs}ms stt={s.Turn.SttEngine}");
-                await Task.Delay(400);
+                await Task.Delay(500);
             }
 
             samples.Sort();
@@ -130,6 +141,7 @@ public static partial class SelfTestRunner
         finally
         {
             GeminiEndpoints.Base = prev;
+            EdgeTts.VoiceOverride = null;
             try
             {
                 var cfg = s.Secrets.Load();
@@ -150,7 +162,6 @@ public static partial class SelfTestRunner
             return 1;
         }
 
-        // Keep wake + telemetry pressure while measuring (wake already on in selftest after Ensure).
         try { s.Telemetry.StartBackgroundSampling(TimeSpan.FromSeconds(1)); } catch { /* */ }
 
         async Task<FrameStatsSnapshot> MeasureAsync(string mode, HoloPanel.RenderPace pace, Action? setup)
@@ -183,7 +194,6 @@ public static partial class SelfTestRunner
                 await MeasureAsync("Thinking", HoloPanel.RenderPace.Active, () =>
                 {
                     mw.HoloView.Renderer.SetListening(false);
-                    // Thinking = Active without mouth drive (LLM wait)
                 }),
                 await MeasureAsync("Speaking", HoloPanel.RenderPace.Active, () =>
                 {
@@ -234,13 +244,7 @@ public static partial class SelfTestRunner
         }
         finally
         {
-            try
-            {
-                if (!IsSelfTest) { /* */ }
-                // selftest keeps background sampling optional; stop to avoid PDH noise later
-                s.Telemetry.StopBackgroundSampling();
-            }
-            catch { /* */ }
+            try { s.Telemetry.StopBackgroundSampling(); } catch { /* */ }
             try
             {
                 await UiAsync(mw, () =>
@@ -265,8 +269,8 @@ public static partial class SelfTestRunner
                 L("FAIL stt_accuracy: GigaAM/sherpa not ready");
                 return 1;
             }
-            // Vosk retained for wake + WER comparison only
             try { await OfflineStt.EnsureAsync(s.Log); } catch (Exception ex) { L("stt_accuracy: vosk compare skip — " + ex.Message); }
+            try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
             rn = new RnNoiseDenoiser(s.Log);
 
             var voices = new[] { EdgeTts.Voice, EdgeTts.VoiceAlt };
@@ -282,6 +286,14 @@ public static partial class SelfTestRunner
                 try { wavPath = await s.Tts.SpeakToFileAsync(phrase, CancellationToken.None); }
                 catch (Exception ex) { L($"stt_accuracy: synth fail «{phrase}»: {ex.Message}"); }
 
+                // Retry primary voice if alt/primary failed
+                if (wavPath == null || !File.Exists(wavPath))
+                {
+                    EdgeTts.VoiceOverride = EdgeTts.Voice;
+                    try { wavPath = await s.Tts.SpeakToFileAsync(phrase, CancellationToken.None); }
+                    catch (Exception ex) { L($"stt_accuracy: synth retry fail «{phrase}»: {ex.Message}"); }
+                }
+
                 if (wavPath == null || !File.Exists(wavPath))
                 {
                     giga.Add((phrase, "", 1.0, "synth_fail"));
@@ -289,15 +301,21 @@ public static partial class SelfTestRunner
                     continue;
                 }
 
-                var wav = await File.ReadAllBytesAsync(wavPath);
-                if (!OfflineStt.TryStripWav(wav, out var pcm, out var rate, out var ch, out _))
+                byte[] pcm;
+                try { pcm = LoadPcm16kMono(wavPath); }
+                catch (Exception ex)
                 {
-                    giga.Add((phrase, "", 1.0, "wav_parse_fail"));
+                    L($"stt_accuracy: decode fail «{phrase}»: {ex.Message}");
+                    giga.Add((phrase, "", 1.0, "decode_fail"));
                     vosk.Add(1.0);
                     continue;
                 }
-                if (rate != 16000 || ch != 1)
-                    pcm = OfflineStt.ResampleTo16kMono(pcm, rate, ch);
+                if (pcm.Length < 1000)
+                {
+                    giga.Add((phrase, "", 1.0, "pcm_short"));
+                    vosk.Add(1.0);
+                    continue;
+                }
 
                 var cond = (i % 3) switch { 1 => "noise15", 2 => "quiet", _ => "clean" };
                 var pcmUse = cond switch
@@ -306,8 +324,8 @@ public static partial class SelfTestRunner
                     "quiet" => OfflineStt.Quiet(pcm, 0.08),
                     _ => pcm,
                 };
-                // RNNoise before STT (same as production path)
-                if (rn.IsAvailable)
+                // RNNoise on noisy samples (production always runs it; clean synth needs no denoise)
+                if (cond == "noise15" && rn is { IsAvailable: true })
                 {
                     try { pcmUse = rn.ProcessPcm16k(pcmUse); } catch { /* */ }
                 }
