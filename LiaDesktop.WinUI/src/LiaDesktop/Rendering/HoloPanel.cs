@@ -106,13 +106,13 @@ public sealed class HoloPanel : SwapChainPanel
                 break;
             }
             case RenderPace.Active:
-                // Hardware: ~60 fps. WARP/battery: ~30 fps (CI Basic Render cannot sustain 60).
+                // Hardware: ~60 fps. WARP/battery: ~20 fps (Basic Render ~17 fps sustained).
                 if (UseIdleEconomy)
                 {
-                    _renderer.EconomyMode = false; // still full-quality draw, just lower Present rate
-                    _renderer.PresentInterval = 2;
-                    TargetIntervalMs = 33.3;
-                    _timer.Interval = TimeSpan.FromMilliseconds(33);
+                    _renderer.EconomyMode = false; // full-quality draw, lower Present rate
+                    _renderer.PresentInterval = 3;
+                    TargetIntervalMs = 50;
+                    _timer.Interval = TimeSpan.FromMilliseconds(50);
                 }
                 else
                 {

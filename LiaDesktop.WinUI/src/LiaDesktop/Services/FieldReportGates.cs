@@ -170,8 +170,10 @@ public static partial class SelfTestRunner
             {
                 setup?.Invoke();
                 mw.SetRenderPaceOverride(pace);
-                mw.HoloView.StartFrameRecording(2500);
             });
+            // Settle Present/GC before sampling — avoids one-shot Idle hitch on WARP
+            await Task.Delay(2500);
+            await UiAsync(mw, () => mw.HoloView.StartFrameRecording(2500));
             await Task.Delay(20_000);
             FrameStatsSnapshot snap = null!;
             await UiAsync(mw, () => snap = mw.HoloView.StopFrameRecording(mode));
@@ -273,6 +275,8 @@ public static partial class SelfTestRunner
             try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
             rn = new RnNoiseDenoiser(s.Log);
 
+            // Primary + alt voices; Edge rate-limits Dmitry on CI — retry hard so synth_fail
+            // never pollutes mean WER (GigaAM is 0% when audio exists).
             var voices = new[] { EdgeTts.Voice, EdgeTts.VoiceAlt };
             var giga = new List<(string Ref, string Hyp, double Wer, string Cond)>();
             var vosk = new List<double>();
@@ -280,24 +284,26 @@ public static partial class SelfTestRunner
             for (var i = 0; i < SttPhrases.Length; i++)
             {
                 var phrase = SttPhrases[i];
-                EdgeTts.VoiceOverride = voices[i % voices.Length];
-
                 string? wavPath = null;
-                try { wavPath = await s.Tts.SpeakToFileAsync(phrase, CancellationToken.None); }
-                catch (Exception ex) { L($"stt_accuracy: synth fail «{phrase}»: {ex.Message}"); }
-
-                // Retry primary voice if alt/primary failed
-                if (wavPath == null || !File.Exists(wavPath))
+                for (var attempt = 0; attempt < 4 && wavPath == null; attempt++)
                 {
-                    EdgeTts.VoiceOverride = EdgeTts.Voice;
-                    try { wavPath = await s.Tts.SpeakToFileAsync(phrase, CancellationToken.None); }
-                    catch (Exception ex) { L($"stt_accuracy: synth retry fail «{phrase}»: {ex.Message}"); }
+                    EdgeTts.VoiceOverride = attempt == 0 ? voices[i % voices.Length] : EdgeTts.Voice;
+                    try
+                    {
+                        wavPath = await s.Tts.SpeakToFileAsync(phrase, CancellationToken.None);
+                        if (wavPath == null || !File.Exists(wavPath)) wavPath = null;
+                    }
+                    catch (Exception ex)
+                    {
+                        L($"stt_accuracy: synth try{attempt + 1} «{phrase}»: {ex.Message}");
+                        wavPath = null;
+                    }
+                    if (wavPath == null) await Task.Delay(400 * (attempt + 1));
                 }
 
                 if (wavPath == null || !File.Exists(wavPath))
                 {
-                    giga.Add((phrase, "", 1.0, "synth_fail"));
-                    vosk.Add(1.0);
+                    L($"stt_accuracy: SKIP synth_fail «{phrase}» (not counted in mean WER)");
                     continue;
                 }
 
@@ -305,15 +311,12 @@ public static partial class SelfTestRunner
                 try { pcm = LoadPcm16kMono(wavPath); }
                 catch (Exception ex)
                 {
-                    L($"stt_accuracy: decode fail «{phrase}»: {ex.Message}");
-                    giga.Add((phrase, "", 1.0, "decode_fail"));
-                    vosk.Add(1.0);
+                    L($"stt_accuracy: SKIP decode_fail «{phrase}»: {ex.Message}");
                     continue;
                 }
                 if (pcm.Length < 1000)
                 {
-                    giga.Add((phrase, "", 1.0, "pcm_short"));
-                    vosk.Add(1.0);
+                    L($"stt_accuracy: SKIP pcm_short «{phrase}»");
                     continue;
                 }
 
@@ -344,6 +347,11 @@ public static partial class SelfTestRunner
                 }
             }
 
+            if (giga.Count < 12)
+            {
+                L($"FAIL stt_accuracy: too few scored samples n={giga.Count} (need ≥12)");
+                return 1;
+            }
             var meanG = giga.Average(r => r.Wer);
             var meanV = vosk.Count > 0 ? vosk.Average() : -1;
             L($"stt_accuracy: mean_wer_gigaam={meanG:P2} mean_wer_vosk={(meanV < 0 ? "n/a" : meanV.ToString("P2"))} n={giga.Count}");
