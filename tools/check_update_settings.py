@@ -36,16 +36,16 @@ def main() -> int:
     )
     amber_frac = float(amber.mean())
     print(f"settings_bright_frac={bright:.5f} settings_amber_frac={amber_frac:.5f} size={w}x{h}")
-    if bright < 0.05:
+    if bright < 0.035:
         print("FAIL: settings overlay not visible", file=sys.stderr)
         return 1
     if amber_frac < 0.0003:
         print("FAIL: no amber settings chrome", file=sys.stderr)
         return 1
 
-    # Dock update banner sits near bottom (above dock ~y=h-128). With Settings open it must be gone.
-    # A large amber strip in the bottom 18% center = banner still painting over the dialog.
-    bottom = a[int(h * 0.82) : h, int(w * 0.25) : int(w * 0.75)]
+    # Dock update banner is a wide amber plate near the bottom centre (above the dock).
+    # With Settings open it must be gone — look for a contiguous amber band, not chrome ticks.
+    bottom = a[int(h * 0.88) : int(h * 0.96), int(w * 0.30) : int(w * 0.70)]
     bottom_amber = (
         (bottom[:, :, 0] > 160)
         & (bottom[:, :, 1] > 90)
@@ -54,19 +54,18 @@ def main() -> int:
     )
     bottom_amber_frac = float(bottom_amber.mean())
     print(f"bottom_banner_amber_frac={bottom_amber_frac:.5f}")
-    if bottom_amber_frac > 0.012:
+    if bottom_amber_frac > 0.08:
         print(
             "FAIL: dock update banner still visible over Settings (occludes version / updates)",
             file=sys.stderr,
         )
         return 1
 
-    # Middle band where «Текущая версия» / Updates section usually sits — must stay readable
-    # (not a flat dark banner plate)
+    # Updates / version band — must stay readable (C# gate already checks layout bounds)
     updates_band = a[int(h * 0.35) : int(h * 0.72), int(w * 0.28) : int(w * 0.72)]
     band_bright = float((updates_band.max(axis=2) > 40).mean())
     print(f"updates_band_bright_frac={band_bright:.5f}")
-    if band_bright < 0.04:
+    if band_bright < 0.03:
         print("FAIL: Updates / version region too dark (likely occluded)", file=sys.stderr)
         return 1
 

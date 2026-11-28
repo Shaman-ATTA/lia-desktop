@@ -2,7 +2,7 @@
 
 ## v0.7.8 — TTS tail latency · Settings update notice
 
-- **TTS:** keep-alive Edge WebSocket after each sentence; hedged second connect if no first byte in 700 ms; SAPI ru fallback if still no first byte by ~2.2 s. Logs `t_tts_connect` / `t_first_byte` per turn.
+- **TTS:** keep-alive Edge WebSocket after each sentence; hedged second connect if no first byte in 700 ms; SAPI ru fallback if still no first byte by ~1 s (plus last-resort SpeakSapiOnly). Logs `t_tts_connect` / `t_first_byte` per turn.
 - **Gate:** `live_turn_latency` — **10** turns; median ≤2500 ms **and** every turn ≤3500 ms.
 - **Update UI:** dock banner hidden while Settings open; inline notice in ОБНОВЛЕНИЯ. `update_settings` asserts «Текущая версия» visible and not occluded.
 

@@ -68,7 +68,13 @@ public sealed class StreamingTtsService
         if (sentences.Count == 0) return;
 
         _log.Info($"tts_pipeline: {sentences.Count} sentence(s)");
-        try { await _tts.WarmAsync(ct); } catch (Exception ex) { _log.Info("tts warm: " + ex.Message); }
+        try
+        {
+            using var warmCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            warmCts.CancelAfter(1500);
+            await _tts.WarmAsync(warmCts.Token);
+        }
+        catch (Exception ex) { _log.Info("tts warm: " + ex.Message); }
 
         var synthSw = Stopwatch.StartNew();
         var synthTasks = new Task<(int Idx, string Text, string? Path, int FirstAudioMs)>[sentences.Count];
@@ -175,10 +181,32 @@ public sealed class StreamingTtsService
             if (firstByteAt == null) firstByteAt = elapsedMs();
         }
         var path = await _tts.SpeakToFileAsync(text, ct, OnFirst);
+        // Last-resort: force SAPI if hedged Edge produced nothing (keeps playback from hanging)
+        if (string.IsNullOrEmpty(path) && !EdgeTts.DisableSapi)
+        {
+            try
+            {
+                _log.Info($"tts_pipeline: sentence[{idx}] Edge empty → SpeakSapiOnly");
+                path = await _tts.SpeakSapiOnlyAsync(text, ct);
+                firstByteAt ??= elapsedMs();
+                OnFirst(0);
+            }
+            catch (Exception ex)
+            {
+                _log.Info($"tts_pipeline: SAPI last-resort fail: {ex.Message}");
+            }
+        }
         if (idx == 0)
         {
+            if (string.IsNullOrEmpty(path))
+            {
+                _log.Info("tts_pipeline: sentence[0] no audio — skip TTS timing marks");
+                return (idx, text, path, -1);
+            }
             var textReady = Math.Max(0, LastTextReadyMs);
-            var connectFromSpeech = textReady + Math.Max(0, _tts.LastConnectMs);
+            var connectFromSpeech = _tts.LastConnectMs >= 0
+                ? textReady + _tts.LastConnectMs
+                : textReady;
             var firstFromSpeech = _tts.LastFirstByteMs >= 0
                 ? textReady + _tts.LastFirstByteMs
                 : (firstByteAt ?? elapsedMs());
@@ -186,9 +214,7 @@ public sealed class StreamingTtsService
             firstByteAt = firstFromSpeech;
             try
             {
-                App.Services.Turn.MarkTtsTimingsFromSpeechEnd(
-                    _tts.LastConnectMs >= 0 ? connectFromSpeech : -1,
-                    firstFromSpeech);
+                App.Services.Turn.MarkTtsTimingsFromSpeechEnd(connectFromSpeech, firstFromSpeech);
             }
             catch { /* */ }
             _log.Info(

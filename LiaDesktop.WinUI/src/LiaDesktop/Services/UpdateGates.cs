@@ -212,7 +212,7 @@ public static partial class SelfTestRunner
             // Banner must NOT cover «Текущая версия» — dock banner hidden, inline notice shown.
             var settingsShot = Path.Combine(shotDir, "update_settings.png");
             await UiAsync(mw, () => mw.OpenSettingsForUpdateShot());
-            await Task.Delay(500);
+            await Task.Delay(900);
             if (!mw.SettingsUpdateControlsReady)
             {
                 L("FAIL update_check: settings update controls not ready");

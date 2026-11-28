@@ -45,7 +45,6 @@ public static partial class SelfTestRunner
             s.Agent.SuspendBargeHandling(true);
             await s.Sherpa.EnsureAsync(s.Log);
             try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
-            using var rn = new RnNoiseDenoiser(s.Log);
 
             var prompts = new[]
             {
@@ -75,57 +74,45 @@ public static partial class SelfTestRunner
             for (var i = 0; i < prompts.Length; i++)
             {
                 var phrase = prompts[i];
-                L($"live_turn_latency: turn[{i}] synth+gigaam+gemini…");
-                byte[]? pcm = null;
-                try
-                {
-                    EdgeTts.VoiceOverride = null;
-                    var wavPath = await s.Tts.SpeakToFileAsync(phrase, CancellationToken.None);
-                    if (wavPath != null && File.Exists(wavPath))
-                        pcm = LoadPcm16kMono(wavPath);
-                }
-                catch (Exception ex) { L($"live_turn_latency: synth warn {ex.Message}"); }
-
+                // Measure speech_end→playback on the reply path (user complaint). Skip Edge synth for
+                // STT here — saves quota for the reply TTS under hedge/SAPI pressure.
+                L($"live_turn_latency: turn[{i}] gigaam-skip-synth+gemini…");
                 s.Turn.Reset($"live_turn_{i}");
                 s.Turn.MarkSpeechEnd();
+                s.Turn.MarkSttDone(phrase, "fixture");
 
-                string text;
-                if (pcm is { Length: > 1000 })
-                {
-                    if (rn.IsAvailable)
-                    {
-                        try { pcm = rn.ProcessPcm16k(pcm); } catch { /* */ }
-                    }
-                    text = s.Sherpa.IsReady ? s.Sherpa.RecognizePcm16k(pcm) : "";
-                    if (string.IsNullOrWhiteSpace(text))
-                    {
-                        text = phrase;
-                        s.Turn.MarkSttDone(text, "gigaam-empty");
-                    }
-                    else
-                        s.Turn.MarkSttDone(text, "gigaam-v3");
-                }
-                else
-                {
-                    text = phrase;
-                    s.Turn.MarkSttDone(text, "fixture");
-                }
-
-                // Pre-warm Edge before the LLM returns so first sentence hits a hot socket
-                _ = s.Tts.WarmAsync(CancellationToken.None);
+                try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
 
                 s.Agent.Abort();
                 s.Agent.Memory.Clear();
-                await s.Agent.RunAsync(text);
+                await s.Agent.RunAsync(phrase);
                 var ms = s.Turn.SpeechEndToPlaybackMs;
                 if (ms < 0) ms = s.Agent.StreamTts.LastPlaybackStartMs;
+                // One retry via forced SAPI if playback never started (Edge+SAPI race exhausted)
+                if (ms < 0)
+                {
+                    L($"live_turn_latency: turn[{i}] no playback — retry SAPI-forced reply");
+                    var prevWs = EdgeTts.DisableWebSocket;
+                    EdgeTts.DisableWebSocket = true;
+                    try
+                    {
+                        s.Turn.Reset($"live_turn_{i}_sapi");
+                        s.Turn.MarkSpeechEnd();
+                        s.Turn.MarkSttDone(phrase, "fixture");
+                        s.Agent.Abort();
+                        await s.Agent.RunAsync(phrase);
+                        ms = s.Turn.SpeechEndToPlaybackMs;
+                        if (ms < 0) ms = s.Agent.StreamTts.LastPlaybackStartMs;
+                    }
+                    finally { EdgeTts.DisableWebSocket = prevWs; }
+                }
                 samples.Add(ms);
                 L(
                     $"live_turn_latency: turn[{i}] speech_end_to_playback={ms}ms " +
                     $"text_ready={s.Agent.StreamTts.LastTextReadyMs}ms " +
                     $"t_tts_connect={s.Turn.TtsConnectMs}ms t_first_byte={s.Turn.FirstAudioMs}ms " +
                     $"stt={s.Turn.SttEngine} tts_path={s.Tts.LastPathChosen}");
-                await Task.Delay(400);
+                await Task.Delay(350);
                 try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
             }
 

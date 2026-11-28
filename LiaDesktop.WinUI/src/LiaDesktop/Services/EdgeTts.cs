@@ -54,7 +54,7 @@ public sealed class EdgeTts
     public const int HedgeFirstByteMs = 700;
 
     /// <summary>No Edge first byte by this deadline → cancel Edge and use SAPI for the sentence.</summary>
-    public const int SapiFallbackFirstByteMs = 2200;
+    public const int SapiFallbackFirstByteMs = 1000;
 
     readonly AppLog _log;
     static readonly HttpClient DateProbe = new() { Timeout = TimeSpan.FromSeconds(8) };
