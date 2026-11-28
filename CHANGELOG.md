@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.7.7 — update_check full window · deferred auto-check
+
+- **update_check proof:** full HWND `PrintWindow` composite (same path as layout shots) — HUD + «Доступно обновление» with «Обновить»/«Позже» visible; gate asserts element visible, non-zero bounds, `noticed=True`, plus `tools/check_update_notice.py` pixel/(optional OCR). Artifact `update_check.png`.
+- **update_settings.png:** Settings overlay with current version, auto-check toggle, «Проверить сейчас»; `tools/check_update_settings.py` hard-gated.
+- **Latency:** first GitHub Releases check deferred ~90s after start (selftest still skips the loop); update_* gates run after live Gemini so installer/HTTP work does not contend with `t_text_ready` / `t_playback_start`. Live latency variance remains Gemini/network-dominated when keys are present.
+- Prior hard gates unchanged. Head / materials / lip sync untouched.
+
+
 ## v0.7.6 — обновление на месте
 
 - **Installer upgrade:** same AppId — upgrades over an existing install (closes LiaDesktop via CloseApplications, replaces binaries, keeps settings / `memory.json` / Vosk / logs under `%LOCALAPPDATA%`). Same-version reinstall and downgrade allowed.

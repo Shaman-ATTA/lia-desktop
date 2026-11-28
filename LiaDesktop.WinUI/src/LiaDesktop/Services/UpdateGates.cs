@@ -1,8 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
-using LiaDesktop.Services.Tools;
-using MainWindow = LiaDesktop.MainWindow;
+using WinRT.Interop;
 
 namespace LiaDesktop.Services;
 
@@ -146,47 +145,94 @@ public static partial class SelfTestRunner
                 L($"FAIL update_check: status={check.Status}");
                 return 1;
             }
-            if (App.MainWindowInstance is MainWindow mw)
-            {
-                mw.DispatcherQueue.TryEnqueue(() => mw.ShowUpdateBanner(check.Info));
-                await Task.Delay(400);
-                if (!mw.IsUpdateBannerVisible)
-                {
-                    L("FAIL update_check: UpdateBanner not visible");
-                    return 1;
-                }
-                if (!mw.UpdateBannerCaption.Contains("v9.8.7", StringComparison.OrdinalIgnoreCase) &&
-                    !mw.UpdateBannerCaption.Contains("9.8.7", StringComparison.Ordinal))
-                {
-                    L($"FAIL update_check: banner text «{mw.UpdateBannerCaption}»");
-                    return 1;
-                }
-                var shotDir = !string.IsNullOrEmpty(OutPath)
-                    ? Path.GetDirectoryName(OutPath)!
-                    : Environment.CurrentDirectory;
-                var shot = Path.Combine(shotDir, "update_check.png");
-                try
-                {
-                    // Prefer window composite; fall back to primary capture
-                    mw.SaveParityWindowPng(shot);
-                }
-                catch
-                {
-                    try { ScreenCapture.CapturePrimary(shot); } catch { /* */ }
-                }
-                if (!File.Exists(shot))
-                {
-                    L("FAIL update_check: screenshot missing");
-                    return 1;
-                }
-                L($"update_check: screenshot={shot}");
-            }
-            else
+            if (App.MainWindowInstance is not MainWindow mw)
             {
                 L("FAIL update_check: MainWindow missing");
                 return 1;
             }
-            L($"update_check: PASS tag={check.Info.Tag} noticed={(seen != null)}");
+
+            await UiAsync(mw, () =>
+            {
+                ShowWindow(WindowNative.GetWindowHandle(mw), SwRestore);
+                mw.CloseSettingsOverlay();
+                mw.ShowUpdateBanner(check.Info!);
+            });
+            await Task.Delay(600);
+
+            double bx = 0, by = 0, bw = 0, bh = 0;
+            var boundsOk = false;
+            await UiAsync(mw, () =>
+            {
+                boundsOk = mw.TryGetUpdateBannerBounds(out bx, out by, out bw, out bh);
+            });
+            L($"update_check: banner_bounds x={bx:F0} y={by:F0} w={bw:F0} h={bh:F0} visible={mw.IsUpdateBannerVisible}");
+            if (!mw.IsUpdateBannerVisible || !boundsOk || bw < 80 || bh < 24)
+            {
+                L($"FAIL update_check: notice not on-screen (visible={mw.IsUpdateBannerVisible} boundsOk={boundsOk} {bw:F0}x{bh:F0})");
+                return 1;
+            }
+            if (!mw.UpdateBannerCaption.Contains("v9.8.7", StringComparison.OrdinalIgnoreCase) &&
+                !mw.UpdateBannerCaption.Contains("9.8.7", StringComparison.Ordinal))
+            {
+                L($"FAIL update_check: banner text «{mw.UpdateBannerCaption}»");
+                return 1;
+            }
+            if (!mw.UpdateBannerCaption.Contains("Доступно обновление", StringComparison.Ordinal))
+            {
+                L($"FAIL update_check: missing «Доступно обновление» in «{mw.UpdateBannerCaption}»");
+                return 1;
+            }
+            if (seen == null)
+            {
+                L("FAIL update_check: UpdateAvailable event not raised (noticed=False)");
+                return 1;
+            }
+
+            var shotDir = !string.IsNullOrEmpty(OutPath)
+                ? Path.GetDirectoryName(OutPath)!
+                : Environment.CurrentDirectory;
+            var shot = Path.Combine(shotDir, "update_check.png");
+            await UiAsync(mw, () => mw.SaveFullWindowPng(shot));
+            await Task.Delay(200);
+            if (!File.Exists(shot) || new FileInfo(shot).Length < 20_000)
+            {
+                L("FAIL update_check: screenshot missing or too small (need full window)");
+                return 1;
+            }
+            L($"update_check: screenshot={shot} bytes={new FileInfo(shot).Length}");
+
+            // Pixel (+ optional OCR) proof the notice is painted in the PNG
+            if (RunPythonCheck("tools/check_update_notice.py", shot, "--tag", "v9.8.7", L) != 0)
+            {
+                L("FAIL update_check: notice pixel/OCR check failed");
+                return 1;
+            }
+
+            // Settings shot: version + auto-check toggle + «Проверить сейчас»
+            var settingsShot = Path.Combine(shotDir, "update_settings.png");
+            await UiAsync(mw, () => mw.OpenSettingsForUpdateShot());
+            await Task.Delay(500);
+            if (!mw.SettingsUpdateControlsReady)
+            {
+                L("FAIL update_check: settings update controls not ready");
+                return 1;
+            }
+            await UiAsync(mw, () => mw.SaveFullWindowPng(settingsShot));
+            await Task.Delay(200);
+            await UiAsync(mw, () => mw.CloseSettingsOverlay());
+            if (!File.Exists(settingsShot) || new FileInfo(settingsShot).Length < 20_000)
+            {
+                L("FAIL update_check: update_settings.png missing or too small");
+                return 1;
+            }
+            L($"update_check: settings_screenshot={settingsShot} bytes={new FileInfo(settingsShot).Length}");
+            if (RunPythonCheck("tools/check_update_settings.py", settingsShot, L) != 0)
+            {
+                L("FAIL update_check: settings pixel/OCR check failed");
+                return 1;
+            }
+
+            L($"update_check: PASS tag={check.Info.Tag} noticed=True banner={bw:F0}x{bh:F0}");
             return 0;
         }
         catch (Exception ex)
@@ -198,7 +244,52 @@ public static partial class SelfTestRunner
         {
             try { server?.Kill(entireProcessTree: true); } catch { /* */ }
             try { s.Updates.Dismiss(); } catch { /* */ }
+            try
+            {
+                if (App.MainWindowInstance is MainWindow mw)
+                    await UiAsync(mw, () => { mw.CloseSettingsOverlay(); mw.UpdatesDismissUi(); });
+            }
+            catch { /* */ }
         }
+    }
+
+    static int RunPythonCheck(string relativeScript, string png, Action<string> L) =>
+        RunPythonCheck(relativeScript, png, null, null, L);
+
+    static int RunPythonCheck(string relativeScript, string png, string? a1, string? a2, Action<string> L)
+    {
+        var py = FindPython();
+        if (py == null)
+        {
+            L("FAIL update: python missing for " + relativeScript);
+            return 1;
+        }
+        var script = FindRepoFile(relativeScript);
+        if (script == null)
+        {
+            L("FAIL update: missing " + relativeScript);
+            return 1;
+        }
+        var args = $"\"{script}\" \"{png}\"";
+        if (!string.IsNullOrEmpty(a1)) args += " " + a1;
+        if (!string.IsNullOrEmpty(a2)) args += " " + a2;
+        L($"pycheck: {py} {args}");
+        var p = Process.Start(new ProcessStartInfo
+        {
+            FileName = py,
+            Arguments = args,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        });
+        if (p == null) return 1;
+        var stdout = p.StandardOutput.ReadToEnd();
+        var stderr = p.StandardError.ReadToEnd();
+        p.WaitForExit(60_000);
+        foreach (var line in (stdout + "\n" + stderr).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            L("  " + line.TrimEnd());
+        return p.ExitCode;
     }
 
     static async Task<int> GateUpdateUpgradeExistsAsync(AppServices s, Action<string> L)
@@ -213,7 +304,7 @@ public static partial class SelfTestRunner
             var newSetup = FindCurrentSetupExe(L);
             if (newSetup == null) return 1;
 
-            // Previous release installer (real v0.7.5 from GitHub)
+            // Previous release installer (real v0.7.6 from GitHub)
             var oldSetup = await EnsurePreviousSetupAsync(L);
             if (oldSetup == null) return 1;
 
@@ -274,9 +365,9 @@ public static partial class SelfTestRunner
             var vi = FileVersionInfo.GetVersionInfo(exe);
             var ver = vi.FileVersion ?? vi.ProductVersion ?? "";
             L($"update_upgrade_exists: installed FileVersion={ver}");
-            if (!ver.StartsWith("0.7.6", StringComparison.Ordinal))
+            if (!ver.StartsWith("0.7.7", StringComparison.Ordinal))
             {
-                L($"FAIL update_upgrade_exists: expected 0.7.6*, got {ver}");
+                L($"FAIL update_upgrade_exists: expected 0.7.7*, got {ver}");
                 return 1;
             }
 
@@ -394,7 +485,7 @@ public static partial class SelfTestRunner
                 return 1;
 
             var port = FreePort();
-            server = StartFakeRelease(port, "v0.7.7", newerSetup, badSha: false, L);
+            server = StartFakeRelease(port, "v0.7.8", newerSetup, badSha: false, L);
             if (server == null) return 1;
             if (!await WaitHttpOk($"http://127.0.0.1:{port}/_control/health", 15_000))
             {
@@ -432,9 +523,9 @@ public static partial class SelfTestRunner
                     {
                         var vi = FileVersionInfo.GetVersionInfo(exe);
                         L($"update_e2e: FileVersion after={vi.FileVersion}");
-                        if (!(vi.FileVersion ?? "").StartsWith("0.7.7", StringComparison.Ordinal))
+                        if (!(vi.FileVersion ?? "").StartsWith("0.7.8", StringComparison.Ordinal))
                         {
-                            L($"FAIL update_e2e: expected 0.7.7* got {vi.FileVersion}");
+                            L($"FAIL update_e2e: expected 0.7.8* got {vi.FileVersion}");
                             return 1;
                         }
                         L("update_e2e: PASS");
@@ -449,7 +540,7 @@ public static partial class SelfTestRunner
                     if (File.Exists(exe))
                     {
                         var ver = FileVersionInfo.GetVersionInfo(exe).FileVersion ?? "";
-                        if (ver.StartsWith("0.7.7", StringComparison.Ordinal) &&
+                        if (ver.StartsWith("0.7.8", StringComparison.Ordinal) &&
                             !File.Exists(Path.Combine(e2eDir, "update-e2e-pending.json")))
                         {
                             L($"update_e2e: FileVersion={ver} pending cleared — launching to complete marker");
@@ -460,12 +551,12 @@ public static partial class SelfTestRunner
                                 UseShellExecute = false,
                             });
                             // env not inherited for marker path — pending already gone; write PASS ourselves
-                            File.WriteAllText(marker, $"update_e2e: PASS version=0.7.7 (install verified)\n");
+                            File.WriteAllText(marker, $"update_e2e: PASS version=0.7.8 (install verified)\n");
                             try { p?.Kill(entireProcessTree: true); } catch { /* */ }
                             L("update_e2e: PASS");
                             return 0;
                         }
-                        if (ver.StartsWith("0.7.7", StringComparison.Ordinal))
+                        if (ver.StartsWith("0.7.8", StringComparison.Ordinal))
                         {
                             // Version bumped but pending still there — relaunch so TryComplete runs
                             L($"update_e2e: FileVersion={ver} pending still present — relaunch");
@@ -534,9 +625,9 @@ public static partial class SelfTestRunner
         }
         foreach (var c in new[]
                  {
-                     Path.Combine(Environment.CurrentDirectory, "LiaDesktop-0.7.6-setup.exe"),
-                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "LiaDesktop-0.7.6-setup.exe")),
-                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "LiaDesktop-0.7.6-setup.exe")),
+                     Path.Combine(Environment.CurrentDirectory, "LiaDesktop-0.7.7-setup.exe"),
+                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "LiaDesktop-0.7.7-setup.exe")),
+                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "LiaDesktop-0.7.7-setup.exe")),
                  })
         {
             if (File.Exists(c))
@@ -549,20 +640,20 @@ public static partial class SelfTestRunner
         var dir = new DirectoryInfo(Environment.CurrentDirectory);
         for (var i = 0; i < 6 && dir != null; i++, dir = dir.Parent)
         {
-            var p = Path.Combine(dir.FullName, "LiaDesktop-0.7.6-setup.exe");
+            var p = Path.Combine(dir.FullName, "LiaDesktop-0.7.7-setup.exe");
             if (File.Exists(p))
             {
                 L($"update: setup={p}");
                 return p;
             }
-            var art = Path.Combine(dir.FullName, "artifacts", "LiaDesktop-0.7.6-setup.exe");
+            var art = Path.Combine(dir.FullName, "artifacts", "LiaDesktop-0.7.7-setup.exe");
             if (File.Exists(art))
             {
                 L($"update: setup={art}");
                 return art;
             }
         }
-        L("FAIL update: LiaDesktop-0.7.6-setup.exe not found (set LIA_SETUP_EXE)");
+        L("FAIL update: LiaDesktop-0.7.7-setup.exe not found (set LIA_SETUP_EXE)");
         return null;
     }
 
@@ -574,7 +665,7 @@ public static partial class SelfTestRunner
             L($"update_e2e: payload={env}");
             return env;
         }
-        foreach (var name in new[] { "LiaDesktop-0.7.7-setup.exe", "LiaDesktop-update-payload-setup.exe" })
+        foreach (var name in new[] { "LiaDesktop-0.7.8-setup.exe", "LiaDesktop-update-payload-setup.exe" })
         {
             var dir = new DirectoryInfo(Environment.CurrentDirectory);
             for (var i = 0; i < 6 && dir != null; i++, dir = dir.Parent)
@@ -593,7 +684,7 @@ public static partial class SelfTestRunner
                 }
             }
         }
-        L("FAIL update_e2e: payload setup missing (set LIA_UPDATE_E2E_SETUP to 0.7.7 installer)");
+        L("FAIL update_e2e: payload setup missing (set LIA_UPDATE_E2E_SETUP to 0.7.8 installer)");
         return null;
     }
 
@@ -605,19 +696,19 @@ public static partial class SelfTestRunner
             L($"update_upgrade_exists: prev={env}");
             return env;
         }
-        var cache = Path.Combine(Path.GetTempPath(), "LiaDesktop-0.7.5-setup.exe");
+        var cache = Path.Combine(Path.GetTempPath(), "LiaDesktop-0.7.6-setup.exe");
         if (File.Exists(cache) && new FileInfo(cache).Length > 1_000_000)
         {
             L($"update_upgrade_exists: prev cache={cache}");
             return cache;
         }
         var url = Environment.GetEnvironmentVariable("LIA_PREV_SETUP_URL")
-                  ?? "https://github.com/Shaman-ATTA/lia-desktop/releases/download/v0.7.5/LiaDesktop-0.7.5-setup.exe";
+                  ?? "https://github.com/Shaman-ATTA/lia-desktop/releases/download/v0.7.6/LiaDesktop-0.7.6-setup.exe";
         L($"update_upgrade_exists: downloading {url}");
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("LiaDesktop-SelfTest/0.7.6");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("LiaDesktop-SelfTest/0.7.7");
             var bytes = await http.GetByteArrayAsync(url);
             await File.WriteAllBytesAsync(cache, bytes);
             L($"update_upgrade_exists: downloaded {bytes.Length} bytes");

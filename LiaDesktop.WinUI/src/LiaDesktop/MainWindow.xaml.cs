@@ -75,6 +75,13 @@ public sealed partial class MainWindow : Window
 
     public void SaveHoloPng(string path) => Holo.Renderer.SaveBackbufferPng(path);
 
+    /// <summary>Real HWND PrintWindow capture (full XAML HUD + overlays) — same as CI layout shots.</summary>
+    public void SaveFullWindowPng(string path)
+    {
+        var hwnd = WindowNative.GetWindowHandle(this);
+        WindowCapture.SaveHwndPng(hwnd, path);
+    }
+
     /// <summary>
     /// Parity / framing dumps: hologram composited into a 1024×720 window chrome plate
     /// (title + dock + centre column) so check_framing viewport/arc bands match smoke shots.
@@ -1155,6 +1162,8 @@ public sealed partial class MainWindow : Window
         UpdateBannerText.Text = $"Доступно обновление {info.Tag}";
         UpdateBannerProgress.Visibility = Visibility.Collapsed;
         UpdateBanner.Visibility = Visibility.Visible;
+        UpdateBanner.UpdateLayout();
+        Root.UpdateLayout();
     }
 
     /// <summary>Selftest: is the update HUD notice visible?</summary>
@@ -1162,7 +1171,64 @@ public sealed partial class MainWindow : Window
 
     public string UpdateBannerCaption => UpdateBannerText.Text ?? "";
 
-    void UpdateLater_Click(object sender, RoutedEventArgs e) => _s.Updates.Dismiss();
+    /// <summary>
+    /// Layout bounds of the notice inside the window (DIP). Zero size ⇒ not rendered.
+    /// </summary>
+    public bool TryGetUpdateBannerBounds(out double x, out double y, out double w, out double h)
+    {
+        x = y = w = h = 0;
+        if (UpdateBanner.Visibility != Visibility.Visible) return false;
+        UpdateBanner.UpdateLayout();
+        w = UpdateBanner.ActualWidth;
+        h = UpdateBanner.ActualHeight;
+        if (w < 8 || h < 8) return false;
+        try
+        {
+            var t = UpdateBanner.TransformToVisual(Root);
+            var p = t.TransformPoint(new Windows.Foundation.Point(0, 0));
+            x = p.X;
+            y = p.Y;
+        }
+        catch
+        {
+            return false;
+        }
+        return x >= -2 && y >= -2;
+    }
+
+    public void OpenSettingsForUpdateShot()
+    {
+        var cfg = _s.Secrets.Load();
+        AutoUpdateBox.IsChecked = cfg.AutoCheckUpdates;
+        UpdateVersionLine.Text = $"Текущая версия — {AppVersion.Display}";
+        UpdateCheckHint.Text = "";
+        SettingsOverlay.Visibility = Visibility.Visible;
+        SettingsOverlay.UpdateLayout();
+        // Scroll toward updates section
+        try
+        {
+            UpdateVersionLine.StartBringIntoView();
+            CheckUpdatesButton.StartBringIntoView();
+        }
+        catch { /* */ }
+    }
+
+    public void CloseSettingsOverlay() => SettingsOverlay.Visibility = Visibility.Collapsed;
+
+    public bool SettingsUpdateControlsReady =>
+        SettingsOverlay.Visibility == Visibility.Visible
+        && AutoUpdateBox.Visibility == Visibility.Visible
+        && CheckUpdatesButton.Visibility == Visibility.Visible
+        && !string.IsNullOrWhiteSpace(UpdateVersionLine.Text)
+        && UpdateVersionLine.Text.Contains("Текущая версия", StringComparison.Ordinal);
+
+    void UpdateLater_Click(object sender, RoutedEventArgs e) => UpdatesDismissUi();
+
+    public void UpdatesDismissUi()
+    {
+        _s.Updates.Dismiss();
+        UpdateBanner.Visibility = Visibility.Collapsed;
+    }
 
     async void UpdateNow_Click(object sender, RoutedEventArgs e)
     {

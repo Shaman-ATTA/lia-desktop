@@ -101,8 +101,9 @@ public sealed class UpdateService : IDisposable
         _timerCts = cts;
         _ = Task.Run(async () =>
         {
-            // Startup delay so HUD is up
-            try { await Task.Delay(TimeSpan.FromSeconds(8), cts.Token); }
+            // Defer first check (~90s) so boot + first Gemini turn are not fighting GitHub HTTP.
+            // Selftest never starts this loop (AppServices skips it under --selftest).
+            try { await Task.Delay(TimeSpan.FromSeconds(90), cts.Token); }
             catch { return; }
             while (!cts.IsCancellationRequested)
             {

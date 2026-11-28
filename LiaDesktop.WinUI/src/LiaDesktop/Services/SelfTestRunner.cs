@@ -138,10 +138,6 @@ public static partial class SelfTestRunner
             Checkpoint("ltm");
             failed += GateLtm(services, L);
 
-            Checkpoint("update");
-            failed += await RunUpdateGatesAsync(services, L);
-            Checkpoint("after_update");
-
             // Persistent log file gate (+ sample_log.txt with wake DETECT lines)
             failed += RunLogFileGate(services, L);
 
@@ -150,6 +146,7 @@ public static partial class SelfTestRunner
             failed += await RunMemoryGatesAsync(services, baseUrl, L);
             Checkpoint("after_memory");
 
+            // Live Gemini BEFORE update_* so installer downloads don't contend with t_text_ready
             if (!string.IsNullOrWhiteSpace(liveKey))
             {
                 var liveFail = await RunLiveAsync(services, liveKey!, L);
@@ -163,6 +160,11 @@ public static partial class SelfTestRunner
                 L("SKIP live: GEMINI_API_KEY absent");
                 L("vision_live: SKIP (no GEMINI_API_KEY)");
             }
+            Checkpoint("after_live");
+
+            Checkpoint("update");
+            failed += await RunUpdateGatesAsync(services, L);
+            Checkpoint("after_update");
         }
         catch (Exception ex)
         {

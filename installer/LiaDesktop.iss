@@ -1,6 +1,6 @@
 ; Inno Setup — per-user install, no admin; in-place upgrade over same AppId
 #ifndef MyAppVersion
-#define MyAppVersion "0.7.6"
+#define MyAppVersion "0.7.7"
 #endif
 #ifndef MyAppPublishDir
 #define MyAppPublishDir "..\publish\LiaDesktop"

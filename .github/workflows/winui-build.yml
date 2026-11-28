@@ -103,11 +103,11 @@ jobs:
         shell: pwsh
         run: |
           if (Get-Command 7z -ErrorAction SilentlyContinue) {
-            7z a -tzip -mx=9 LiaDesktop-0.7.6-win-x64.zip ".\publish\LiaDesktop\*" | Out-Host
+            7z a -tzip -mx=9 LiaDesktop-0.7.7-win-x64.zip ".\publish\LiaDesktop\*" | Out-Host
           } else {
-            Compress-Archive -Path publish/LiaDesktop/* -DestinationPath LiaDesktop-0.7.6-win-x64.zip -CompressionLevel Optimal -Force
+            Compress-Archive -Path publish/LiaDesktop/* -DestinationPath LiaDesktop-0.7.7-win-x64.zip -CompressionLevel Optimal -Force
           }
-          Get-Item LiaDesktop-0.7.6-win-x64.zip | Format-List Name,Length
+          Get-Item LiaDesktop-0.7.7-win-x64.zip | Format-List Name,Length
 
       - name: Build Inno Setup installer
         shell: pwsh
@@ -120,13 +120,13 @@ jobs:
           if (-not $iscc) { throw "ISCC.exe not found" }
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           & $iscc /Q installer\LiaDesktop.iss
-          $setup = Get-Item artifacts\LiaDesktop-0.7.6-setup.exe
-          Copy-Item $setup.FullName .\LiaDesktop-0.7.6-setup.exe -Force
+          $setup = Get-Item artifacts\LiaDesktop-0.7.7-setup.exe
+          Copy-Item $setup.FullName .\LiaDesktop-0.7.7-setup.exe -Force
           $setup | Format-List Name,Length
-          $zip = Get-Item LiaDesktop-0.7.6-win-x64.zip
+          $zip = Get-Item LiaDesktop-0.7.7-win-x64.zip
           Write-Host ("SIZES zip={0:N0} setup={1:N0}" -f $zip.Length,$setup.Length)
 
-      - name: Build update e2e payload installer (v0.7.7 bits)
+      - name: Build update e2e payload installer (v0.7.8 bits)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -148,7 +148,7 @@ jobs:
             /p:AppxPackage=false `
             /p:GenerateAppxPackageOnBuild=false `
             /p:PublishReadyToRun=false `
-            /p:Version=0.7.7 `
+            /p:Version=0.7.8 `
             /p:PublishDir="$out\" `
             /p:PublishProtocol=FileSystem `
             /v:m
@@ -157,16 +157,16 @@ jobs:
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          & $iscc /Q "/DMyAppVersion=0.7.7" "/DMyAppPublishDir=..\publish-update\LiaDesktop" installer\LiaDesktop.iss
-          Copy-Item artifacts\LiaDesktop-0.7.7-setup.exe .\LiaDesktop-0.7.7-setup.exe -Force
-          Get-Item .\LiaDesktop-0.7.7-setup.exe | Format-List Name,Length
+          & $iscc /Q "/DMyAppVersion=0.7.8" "/DMyAppPublishDir=..\publish-update\LiaDesktop" installer\LiaDesktop.iss
+          Copy-Item artifacts\LiaDesktop-0.7.8-setup.exe .\LiaDesktop-0.7.8-setup.exe -Force
+          Get-Item .\LiaDesktop-0.7.8-setup.exe | Format-List Name,Length
 
       - name: SHA256SUMS for release assets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $lines = @()
-          foreach ($f in @('LiaDesktop-0.7.6-setup.exe','LiaDesktop-0.7.6-win-x64.zip')) {
+          foreach ($f in @('LiaDesktop-0.7.7-setup.exe','LiaDesktop-0.7.7-win-x64.zip')) {
             if (-not (Test-Path $f)) { throw "missing $f for SHA256SUMS" }
             $h = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLowerInvariant()
             $lines += "$h  $f"
@@ -311,8 +311,8 @@ jobs:
         env:
           # Optional — absent secrets are empty; never echo the value
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          LIA_SETUP_EXE: ${{ github.workspace }}/LiaDesktop-0.7.6-setup.exe
-          LIA_UPDATE_E2E_SETUP: ${{ github.workspace }}/LiaDesktop-0.7.7-setup.exe
+          LIA_SETUP_EXE: ${{ github.workspace }}/LiaDesktop-0.7.7-setup.exe
+          LIA_UPDATE_E2E_SETUP: ${{ github.workspace }}/LiaDesktop-0.7.8-setup.exe
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = Join-Path $PWD 'publish/LiaDesktop/LiaDesktop.exe'
@@ -407,8 +407,24 @@ jobs:
             if ($txt -notmatch 'update_offline: PASS') { throw "selftest missing update_offline PASS" }
             if ($txt -notmatch 'update_sha_mismatch: PASS') { throw "selftest missing update_sha_mismatch PASS" }
             if ($txt -notmatch 'update_check: PASS') { throw "selftest missing update_check PASS" }
+            if ($txt -notmatch 'update_check: PASS.*noticed=True') { throw "selftest update_check missing noticed=True" }
+            if ($txt -notmatch 'update_notice_pixels: PASS') { throw "selftest missing update_notice_pixels PASS" }
+            if ($txt -notmatch 'update_settings_pixels: PASS') { throw "selftest missing update_settings_pixels PASS" }
             if ($txt -notmatch 'update_upgrade_exists: PASS') { throw "selftest missing update_upgrade_exists PASS" }
             if ($txt -notmatch 'update_e2e: PASS') { throw "selftest missing update_e2e PASS" }
+            foreach ($shot in @('update_check.png','update_settings.png')) {
+              if (-not (Test-Path $shot)) { throw "$shot missing after selftest" }
+              $fi = Get-Item $shot
+              if ($fi.Length -lt 50KB) { throw "$shot too small ($($fi.Length) bytes) — expect full-window composite" }
+              Add-Type -AssemblyName System.Drawing
+              $bmp = [System.Drawing.Bitmap]::FromFile((Resolve-Path $shot))
+              try {
+                if ($bmp.Width -lt 600 -or $bmp.Height -lt 400) {
+                  throw "$shot dimensions $($bmp.Width)x$($bmp.Height) too small for full window"
+                }
+                Write-Host ("{0}: {1}x{2} {3:N0} bytes" -f $shot,$bmp.Width,$bmp.Height,$fi.Length)
+              } finally { $bmp.Dispose() }
+            }
             if ($txt -notmatch 'log_file: PASS') { throw "selftest missing log_file PASS" }
             if ($txt -notmatch 'render_role: PASS') { throw "selftest missing render_role PASS" }
             if ($txt -notmatch 'render_nondefault_comm: PASS') { throw "selftest missing render_nondefault_comm PASS" }
@@ -804,7 +820,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $setup = Join-Path $PWD 'LiaDesktop-0.7.6-setup.exe'
+          $setup = Join-Path $PWD 'LiaDesktop-0.7.7-setup.exe'
           if (-not (Test-Path $setup)) { throw "setup missing" }
           $dir = Join-Path $env:LOCALAPPDATA 'LiaDesktop-smoke'
           if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
@@ -830,10 +846,11 @@ jobs:
         with:
           name: winui-smoke-${{ github.run_id }}
           path: |
-            LiaDesktop-0.7.6-win-x64.zip
-            LiaDesktop-0.7.6-setup.exe
+            LiaDesktop-0.7.7-win-x64.zip
+            LiaDesktop-0.7.7-setup.exe
             SHA256SUMS
             update_check.png
+            update_settings.png
             desktop_winui_front.png
             desktop_winui_threequarter.png
             desktop_winui_profile.png
@@ -863,14 +880,13 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           NOTES=$(cat <<'EOF'
-          Lia Desktop **v0.7.6** — обновление на месте
+          Lia Desktop **v0.7.7** — update_check полный кадр · отложенный auto-check
 
-          - Установщик обновляет существующую установку без удаления (тот же AppId): закрывает LiaDesktop, меняет файлы, сохраняет настройки, memory.json, Vosk и логи в %LOCALAPPDATA%
-          - Повторная установка той же версии и откат на более старую — без ошибок
-          - Автообновление в приложении: проверка GitHub Releases при старте и каждые 6 ч; уведомление «Доступно обновление vX.Y.Z» (Обновить / Позже); в Настройках — «Проверять обновления автоматически» и «Проверить сейчас»
-          - «Обновить» скачивает setup, сверяет SHA256 с SHA256SUMS релиза, ставит тихо и перезапускает Лиа
-          - Голос: «Лиа, обнови себя» / «проверь обновления» (перед установкой — подтверждение)
-          - Жёсткие гейты: update_upgrade_exists, update_check, update_sha_mismatch, update_offline, update_e2e (+ все прежние)
+          - update_check.png / update_settings.png: полный HWND (PrintWindow), как layout-шоты — HUD + «Доступно обновление» / Настройки с версией, тогглом и «Проверить сейчас»; гейт проверяет bounds + пиксели/OCR
+          - Первая проверка GitHub Releases отложена на ~90 с после старта (не конкурирует с первым запросом); далее каждые 6 ч
+          - Установщик обновляет существующую установку без удаления (тот же AppId); настройки / memory.json / Vosk / логи сохраняются
+          - «Обновить» скачивает setup, сверяет SHA256, ставит тихо и перезапускает Лиа; голос «обнови себя» / «проверь обновления»
+          - Жёсткие гейты: update_upgrade_exists, update_check (+ notice/settings pixels), update_sha_mismatch, update_offline, update_e2e (+ все прежние)
           EOF
           )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -878,11 +894,11 @@ jobs:
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Lia Desktop $TAG" --notes "$NOTES"
           fi
-          for f in LiaDesktop-0.7.6-win-x64.zip LiaDesktop-0.7.6-setup.exe SHA256SUMS \
+          for f in LiaDesktop-0.7.7-win-x64.zip LiaDesktop-0.7.7-setup.exe SHA256SUMS \
                    desktop_winui_front.png desktop_winui_threequarter.png desktop_winui_profile.png \
                    desktop_winui_speaking.png desktop_winui_eyes.png desktop_winui_rings.png desktop_winui_hud.png \
                    desktop_winui_front_1080.png desktop_winui_front_4k.png layout_window_max.png selftest.txt \
-                   update_check.png tasklist_before.txt tasklist_after.txt vision_test.png sample_log.txt layout_*.png; do
+                   update_check.png update_settings.png tasklist_before.txt tasklist_after.txt vision_test.png sample_log.txt layout_*.png; do
             for m in $f; do
               if [ -f "$m" ]; then
                 gh release upload "$TAG" "$m" --repo "$GITHUB_REPOSITORY" --clobber
@@ -895,28 +911,27 @@ jobs:
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           echo "RELEASE_URL=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
 
-      - name: Mirror + publish Latest v0.7.6 on main pushes
+      - name: Mirror + publish Latest v0.7.7 on main pushes
         if: success() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          TAG=v0.7.6
+          TAG=v0.7.7
           NOTES=$(cat <<'EOF'
-          Lia Desktop **v0.7.6** — обновление на месте
+          Lia Desktop **v0.7.7** — update_check полный кадр · отложенный auto-check
 
-          - Установщик обновляет существующую установку без удаления (тот же AppId): закрывает LiaDesktop, меняет файлы, сохраняет настройки, memory.json, Vosk и логи в %LOCALAPPDATA%
-          - Повторная установка той же версии и откат на более старую — без ошибок
-          - Автообновление в приложении: проверка GitHub Releases при старте и каждые 6 ч; уведомление «Доступно обновление vX.Y.Z» (Обновить / Позже); в Настройках — «Проверять обновления автоматически» и «Проверить сейчас»
-          - «Обновить» скачивает setup, сверяет SHA256 с SHA256SUMS релиза, ставит тихо и перезапускает Лиа
-          - Голос: «Лиа, обнови себя» / «проверь обновления» (перед установкой — подтверждение)
-          - Жёсткие гейты: update_upgrade_exists, update_check, update_sha_mismatch, update_offline, update_e2e (+ все прежние)
+          - update_check.png / update_settings.png: полный HWND (PrintWindow), как layout-шоты — HUD + «Доступно обновление» / Настройки с версией, тогглом и «Проверить сейчас»; гейт проверяет bounds + пиксели/OCR
+          - Первая проверка GitHub Releases отложена на ~90 с после старта (не конкурирует с первым запросом); далее каждые 6 ч
+          - Установщик обновляет существующую установку без удаления (тот же AppId); настройки / memory.json / Vosk / логи сохраняются
+          - «Обновить» скачивает setup, сверяет SHA256, ставит тихо и перезапускает Лиа; голос «обнови себя» / «проверь обновления»
+          - Жёсткие гейты: update_upgrade_exists, update_check (+ notice/settings pixels), update_sha_mismatch, update_offline, update_e2e (+ все прежние)
           EOF
           )
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Lia Desktop $TAG" --notes "$NOTES"
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "Lia Desktop $TAG" --notes "$NOTES" || true
-          for f in LiaDesktop-0.7.6-win-x64.zip LiaDesktop-0.7.6-setup.exe SHA256SUMS update_check.png desktop_winui_front.png desktop_winui_threequarter.png desktop_winui_profile.png desktop_winui_speaking.png desktop_winui_eyes.png desktop_winui_rings.png desktop_winui_hud.png desktop_winui_front_1080.png desktop_winui_front_4k.png layout_window_max.png selftest.txt tasklist_after.txt vision_test.png sample_log.txt layout_*.png; do
+          for f in LiaDesktop-0.7.7-win-x64.zip LiaDesktop-0.7.7-setup.exe SHA256SUMS update_check.png update_settings.png desktop_winui_front.png desktop_winui_threequarter.png desktop_winui_profile.png desktop_winui_speaking.png desktop_winui_eyes.png desktop_winui_rings.png desktop_winui_hud.png desktop_winui_front_1080.png desktop_winui_front_4k.png layout_window_max.png selftest.txt tasklist_after.txt vision_test.png sample_log.txt layout_*.png; do
             for m in $f; do
               [ -f "$m" ] && gh release upload "$TAG" "$m" --repo "$GITHUB_REPOSITORY" --clobber || true
             done
