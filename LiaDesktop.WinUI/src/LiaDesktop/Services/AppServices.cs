@@ -1,3 +1,4 @@
+using LiaDesktop;
 using LiaDesktop.Services.Tools;
 
 namespace LiaDesktop.Services;
@@ -20,6 +21,7 @@ public sealed class AppServices
     public SystemTelemetry Telemetry { get; } = new();
     public UpdateService Updates { get; private set; } = null!;
     public TurnPerf Turn { get; } = new();
+    public SherpaStt Sherpa { get; } = new();
     public LiaConfig Config { get; private set; } = new();
 
     /// <summary>True when Windows ru-RU speech works; otherwise offline Vosk / Gemini mic.</summary>
@@ -42,7 +44,7 @@ public sealed class AppServices
         BargeIn = new BargeInService(Gemini, Log, Audio);
         Memory = new ConversationMemory(Log);
         Agent = new AgentService(Gemini, Secrets, Log, Tools, Tts, BargeIn, Memory, LongTerm);
-        MicGemini = new MicGeminiListen(Gemini, Log, () => Secrets.Load());
+        MicGemini = new MicGeminiListen(Gemini, Log, Sherpa, () => Secrets.Load());
         MicGemini.PreferOfflineStt = Config.PreferOfflineStt;
         Wake = new WakeWordService(Log);
         Wake.Enabled = Config.WakeWordEnabled;
@@ -52,7 +54,7 @@ public sealed class AppServices
         BargeIn.PlaybackStopped += () => Wake.SetEchoGuard(false);
         Updates = new UpdateService(Log);
         try { Log.WriteStartupDiagnostics(this); } catch { /* */ }
-        // Warm Edge TTS + Gemini model resolve at startup (never block UI)
+        // Warm Edge TTS + GigaAM/Silero + Gemini (never block UI)
         _ = WarmStartupAsync();
         _ = InitSpeechAsync();
         _ = InitWakeAsync();
@@ -67,19 +69,44 @@ public sealed class AppServices
     {
         try { await Gemini.EnsureModelAsync(); } catch { /* */ }
         try { await Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
-        if (Config.PreferOfflineStt || Config.WakeWordEnabled)
+        // Wake still uses Vosk small; follow-up STT uses GigaAM
+        if (Config.WakeWordEnabled)
         {
             try { await OfflineStt.EnsureAsync(Log); } catch { /* */ }
         }
+        if (Config.PreferOfflineStt)
+        {
+            try
+            {
+                SherpaModelStore.Progress += OnModelProgress;
+                await Sherpa.EnsureAsync(Log);
+            }
+            catch (Exception ex) { Log.Info("sherpa warm: " + ex.Message); }
+            finally { SherpaModelStore.Progress -= OnModelProgress; }
+        }
+    }
+
+    void OnModelProgress(string msg, double p)
+    {
+        try
+        {
+            if (App.MainWindowInstance is not MainWindow mw) return;
+            mw.DispatcherQueue.TryEnqueue(() =>
+            {
+                try { mw.SetModelDownloadProgress(msg, p); }
+                catch { /* */ }
+            });
+        }
+        catch { /* */ }
     }
 
     async Task InitSpeechAsync()
     {
         await Speech.InitAsync();
         if (!Speech.IsAvailable)
-            Log.Info("Windows Speech (ru-RU) недоступен — STT: Vosk offline → Gemini fallback.");
+            Log.Info("Windows Speech (ru-RU) недоступен — STT: GigaAM (sherpa) → Gemini fallback.");
         else
-            Log.Info("Windows Speech (ru-RU) доступен; follow-up предпочитает Vosk/Gemini при необходимости.");
+            Log.Info("Windows Speech (ru-RU) доступен; follow-up предпочитает GigaAM/Gemini.");
     }
 
     async Task InitWakeAsync()
@@ -123,6 +150,7 @@ public sealed class AppServices
         try { await MicGemini.StopAsync(); } catch { /* */ }
         try { Updates.Dispose(); } catch { /* */ }
         try { Telemetry.Dispose(); } catch { /* */ }
+        try { Sherpa.Dispose(); } catch { /* */ }
         Wake.Dispose();
         BargeIn.Dispose();
         Audio.Dispose();

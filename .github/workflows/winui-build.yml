@@ -306,6 +306,55 @@ jobs:
           Write-Host "LIA_VOSK_MODEL=$model"
           "LIA_VOSK_MODEL=$model" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Cache GigaAM v3 + Silero VAD
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sherpa
+          key: sherpa-gigaam-v3-2025-12-16-${{ runner.os }}
+
+      - name: Cache / download GigaAM v3 + Silero VAD (sherpa-onnx STT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'sherpa'
+          $folder = 'sherpa-onnx-nemo-ctc-giga-am-v3-russian-2025-12-16'
+          $modelDir = Join-Path $root $folder
+          $shaVad = '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6'
+          $shaModel = 'f86ebfa0429ced91be6054fc344827e9c6c2572f3c318416cd974b06f66437ec'
+          $shaTokens = '17cc514451bcceac9c280068c71502f8448f99e9fb1456b8d0761651fd0392f2'
+          function Get-Sha256([string]$path) {
+            (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
+          }
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $vad = Join-Path $root 'silero_vad.onnx'
+          if (-not (Test-Path $vad) -or (Get-Sha256 $vad) -ne $shaVad) {
+            Write-Host 'Downloading silero_vad.onnx…'
+            Invoke-WebRequest 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx' -OutFile $vad
+            if ((Get-Sha256 $vad) -ne $shaVad) { throw "silero_vad SHA mismatch" }
+          }
+          $modelPath = Join-Path $modelDir 'model.int8.onnx'
+          $tokensPath = Join-Path $modelDir 'tokens.txt'
+          if (-not (Test-Path $modelPath) -or (Get-Sha256 $modelPath) -ne $shaModel -or
+              -not (Test-Path $tokensPath) -or (Get-Sha256 $tokensPath) -ne $shaTokens) {
+            $tbz = Join-Path $root "$folder.tar.bz2"
+            Write-Host 'Downloading GigaAM v3 (~156MB)…'
+            Invoke-WebRequest 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-ctc-giga-am-v3-russian-2025-12-16.tar.bz2' -OutFile $tbz
+            tar -xjf $tbz -C $root
+            Remove-Item $tbz -Force -ErrorAction SilentlyContinue
+            if ((Get-Sha256 $modelPath) -ne $shaModel) { throw "GigaAM model SHA mismatch" }
+            if ((Get-Sha256 $tokensPath) -ne $shaTokens) { throw "GigaAM tokens SHA mismatch" }
+          }
+          if (-not (Test-Path $modelPath)) { throw "GigaAM missing at $modelDir" }
+          $appRoot = Join-Path $env:LOCALAPPDATA 'LiaDesktop\sherpa'
+          New-Item -ItemType Directory -Force -Path $appRoot | Out-Null
+          $appModel = Join-Path $appRoot $folder
+          if (-not (Test-Path (Join-Path $appModel 'model.int8.onnx'))) {
+            Copy-Item $modelDir $appModel -Recurse -Force
+          }
+          Copy-Item $vad (Join-Path $appRoot 'silero_vad.onnx') -Force
+          Write-Host "LIA_SHERPA_MODEL=$root"
+          "LIA_SHERPA_MODEL=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: E2E selftest (mock Gemini + optional live key)
         shell: pwsh
         env:
@@ -405,7 +454,10 @@ jobs:
             if ($txt -notmatch 'ltm_recall_new_session: PASS') { throw "selftest missing ltm_recall_new_session PASS" }
             if ($txt -notmatch 'ltm_forget: PASS') { throw "selftest missing ltm_forget PASS" }
             if ($txt -notmatch 'stt_accuracy: PASS') { throw "selftest missing stt_accuracy PASS" }
-            if ($txt -notmatch 'stt_accuracy: PASS.*mean_wer=') { throw "selftest stt_accuracy missing mean_wer=" }
+            if ($txt -notmatch 'stt_accuracy: PASS.*mean_wer_gigaam=') { throw "selftest stt_accuracy missing mean_wer_gigaam=" }
+            if ($txt -notmatch 'mean_wer_vosk=') { throw "selftest stt_accuracy missing mean_wer_vosk= (GigaAM vs Vosk report)" }
+            if ($txt -match 'mean_wer_gigaam=([0-9.]+)%') { Write-Host "WER gigaam=$($Matches[1])%" }
+            if ($txt -match 'mean_wer_vosk=([0-9.]+)%') { Write-Host "WER vosk=$($Matches[1])%" }
             if ($txt -notmatch 'frame_pacing: PASS') { throw "selftest missing frame_pacing PASS" }
             if ($txt -notmatch 'update_offline: PASS') { throw "selftest missing update_offline PASS" }
             if ($txt -notmatch 'update_sha_mismatch: PASS') { throw "selftest missing update_sha_mismatch PASS" }
@@ -886,13 +938,12 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           NOTES=$(cat <<'EOF'
-          Lia Desktop **v0.7.7** — отзывчивость · плавность · слух · диагностика
+          Lia Desktop **v0.7.7** — отзывчивость · плавность · GigaAM · диагностика
 
-          - Медленные ответы: тайминги хода в журнал + perf.log; прогрев Edge/Vosk; автообновление не на старте (~90 с); гейт live_turn_latency (медиана 5 ходов ≤2500 мс speech_end→playback)
-          - Подвисания кругов/лица: телеметрия вне UI/render; Idle 30 fps на GPU (20 на WARP/батарея); Idle→Active мгновенно; гейт frame_pacing (20 с × 4 режима)
-          - Плохой слух: выбор микрофона; Vosk offline STT по умолчанию + Gemini запасной; гейт stt_accuracy (WER ≤15%)
-          - Настройки → Диагностика: тайминги/FPS + «Сохранить отчёт» (zip на рабочий стол)
-          - update_check.png / update_settings.png: полный HWND; все прежние гейты жёсткие
+          - Медленные ответы: тайминги хода + perf.log; прогрев Edge/GigaAM; автообновление ~90 с; гейт live_turn_latency (медиана ≤2500 мс на GigaAM)
+          - Подвисания: телеметрия вне UI/render; Idle 30 fps GPU / 20 WARP; гейт frame_pacing
+          - Слух: RNNoise → Silero VAD → GigaAM v3 (sherpa-onnx, MIT); Vosk только wake; Gemini запасной; first-run SHA256 + HUD; гейт stt_accuracy (WER≤15%, mean_wer_gigaam vs vosk)
+          - Диагностика: тайминги/FPS + zip-отчёт; update_check/settings полный HWND; THIRD_PARTY_NOTICES (без GPL/NC)
           EOF
           )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -925,13 +976,12 @@ jobs:
         run: |
           TAG=v0.7.7
           NOTES=$(cat <<'EOF'
-          Lia Desktop **v0.7.7** — отзывчивость · плавность · слух · диагностика
+          Lia Desktop **v0.7.7** — отзывчивость · плавность · GigaAM · диагностика
 
-          - Медленные ответы: тайминги хода в журнал + perf.log; прогрев Edge/Vosk; автообновление не на старте (~90 с); гейт live_turn_latency (медиана 5 ходов ≤2500 мс speech_end→playback)
-          - Подвисания кругов/лица: телеметрия вне UI/render; Idle 30 fps на GPU (20 на WARP/батарея); Idle→Active мгновенно; гейт frame_pacing (20 с × 4 режима)
-          - Плохой слух: выбор микрофона; Vosk offline STT по умолчанию + Gemini запасной; гейт stt_accuracy (WER ≤15%)
-          - Настройки → Диагностика: тайминги/FPS + «Сохранить отчёт» (zip на рабочий стол)
-          - update_check.png / update_settings.png: полный HWND; все прежние гейты жёсткие
+          - Медленные ответы: тайминги хода + perf.log; прогрев Edge/GigaAM; автообновление ~90 с; гейт live_turn_latency (медиана ≤2500 мс на GigaAM)
+          - Подвисания: телеметрия вне UI/render; Idle 30 fps GPU / 20 WARP; гейт frame_pacing
+          - Слух: RNNoise → Silero VAD → GigaAM v3 (sherpa-onnx, MIT); Vosk только wake; Gemini запасной; first-run SHA256 + HUD; гейт stt_accuracy (WER≤15%, mean_wer_gigaam vs vosk)
+          - Диагностика: тайминги/FPS + zip-отчёт; update_check/settings полный HWND; THIRD_PARTY_NOTICES (без GPL/NC)
           EOF
           )
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \

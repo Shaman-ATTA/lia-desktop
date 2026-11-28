@@ -1,12 +1,13 @@
-using LiaDesktop;
 using System.Collections.Concurrent;
+using LiaDesktop;
 using NAudio.Wave;
+using SherpaOnnx;
 
 namespace LiaDesktop.Services;
 
 /// <summary>
-/// Mic capture (WaveInEvent) + energy VAD → offline Vosk full-vocab STT (default) → Gemini STT fallback.
-/// Injectable capture (selftest): set <see cref="UseInjectableCapture"/> and feed via <see cref="PushCapturePcm"/>.
+/// Mic → RNNoise → Silero VAD → GigaAM v3 (sherpa-onnx) → Gemini STT fallback.
+/// Vosk is wake-word only (elsewhere). Injectable capture for selftest.
 /// </summary>
 public sealed class MicGeminiListen : IDisposable
 {
@@ -15,28 +16,29 @@ public sealed class MicGeminiListen : IDisposable
     readonly GeminiClient _gemini;
     readonly AppLog _log;
     readonly ConcurrentQueue<byte[]> _chunks = new();
+    readonly SherpaStt _sherpa;
     WaveInEvent? _capture;
     WaveFormat? _format;
     CancellationTokenSource? _session;
     Task? _pipeline;
     bool _armed;
     Func<LiaConfig>? _cfg;
+    RnNoiseDenoiser? _rnnoise;
 
     public bool IsListening { get; private set; }
     public bool UseInjectableCapture { get; set; }
     public Func<byte[]?>? MockCapturePull { get; set; }
-
-    /// <summary>Optional: prefer offline STT even when Gemini key present.</summary>
     public bool PreferOfflineStt { get; set; } = true;
 
     public event Action<string>? FinalResult;
     public event Action? TimedOut;
     public event Action? SpeechEnded;
 
-    public MicGeminiListen(GeminiClient gemini, AppLog log, Func<LiaConfig>? cfg = null)
+    public MicGeminiListen(GeminiClient gemini, AppLog log, SherpaStt sherpa, Func<LiaConfig>? cfg = null)
     {
         _gemini = gemini;
         _log = log;
+        _sherpa = sherpa;
         _cfg = cfg;
     }
 
@@ -53,9 +55,19 @@ public sealed class MicGeminiListen : IDisposable
         IsListening = true;
         _armed = true;
 
+        try
+        {
+            await _sherpa.EnsureAsync(_log, ct);
+            _rnnoise ??= new RnNoiseDenoiser(_log);
+        }
+        catch (Exception ex)
+        {
+            _log.Info("sherpa/rnnoise warm: " + ex.Message);
+        }
+
         if (UseInjectableCapture || MockCapturePull != null)
         {
-            _log.Info("Микрофон: STT (injectable capture)…");
+            _log.Info("Микрофон: STT pipeline (injectable)…");
             _pipeline = Task.Run(() => PipelineAsync(ct), ct);
             if (MockCapturePull != null)
                 _ = Task.Run(() => PullLoopAsync(ct), ct);
@@ -70,7 +82,7 @@ public sealed class MicGeminiListen : IDisposable
             {
                 DeviceNumber = deviceNumber,
                 WaveFormat = _format,
-                BufferMilliseconds = 40,
+                BufferMilliseconds = 32,
             };
             _capture.DataAvailable += OnData;
             _capture.RecordingStopped += (_, _) => { };
@@ -78,7 +90,7 @@ public sealed class MicGeminiListen : IDisposable
             var name = deviceNumber >= 0 && deviceNumber < WaveIn.DeviceCount
                 ? WaveIn.GetCapabilities(deviceNumber).ProductName
                 : "default";
-            _log.Info($"Микрофон: WaveIn device={deviceNumber} «{name}» 16k mono…");
+            _log.Info($"Микрофон: WaveIn={deviceNumber} «{name}» → RNNoise → Silero → GigaAM");
             _pipeline = Task.Run(() => PipelineAsync(ct), ct);
         }
         catch (Exception ex)
@@ -101,7 +113,6 @@ public sealed class MicGeminiListen : IDisposable
                 return n;
         }
         catch { /* */ }
-        // Prefer first non-mapper device
         try
         {
             for (var i = 0; i < WaveIn.DeviceCount; i++)
@@ -121,10 +132,7 @@ public sealed class MicGeminiListen : IDisposable
         try
         {
             for (var i = 0; i < WaveIn.DeviceCount; i++)
-            {
-                var c = WaveIn.GetCapabilities(i);
-                list.Add((i, c.ProductName));
-            }
+                list.Add((i, WaveIn.GetCapabilities(i).ProductName));
         }
         catch { /* */ }
         return list;
@@ -179,123 +187,189 @@ public sealed class MicGeminiListen : IDisposable
 
     async Task PipelineAsync(CancellationToken ct)
     {
-        var pcm = new MemoryStream();
+        var preferOffline = PreferOfflineStt;
+        try { preferOffline = _cfg?.Invoke().PreferOfflineStt ?? PreferOfflineStt; } catch { /* */ }
+
+        VoiceActivityDetector? vad = null;
+        var win = 512;
+        var vadBuf = new List<float>(win * 2);
         var speechStarted = false;
-        var silenceMs = 0;
+        var idleMs = 0;
         var speechMs = 0;
-        // Tuned: don't cut words (longer hangover), don't wait forever (cap silence)
-        const int maxMs = 12000;
-        const int silenceEndMs = 700;   // was 900 — snappier end-of-speech
-        const int minSpeechMs = 280;
-        const float startRms = 0.015f;  // slightly more sensitive
-        const float silenceRms = 0.010f;
-        var frameMsEst = 20;
+        var rawPcm = new MemoryStream();
         var timedOut = false;
+        float[]? pendingSeg = null;
 
         try
         {
-            var idleMs = 0;
+            if (preferOffline && _sherpa.IsReady)
+            {
+                try { vad = _sherpa.CreateVad(); }
+                catch (Exception ex)
+                {
+                    _log.Info("silero vad create fail: " + ex.Message);
+                    vad = null;
+                }
+            }
+
             while (!ct.IsCancellationRequested && _armed)
             {
                 if (!_chunks.TryDequeue(out var chunk))
                 {
-                    await Task.Delay(20, ct);
-                    idleMs += 20;
+                    await Task.Delay(15, ct);
+                    idleMs += 15;
                     if (!speechStarted && idleMs >= NoSpeechTimeoutMs)
                     {
-                        _log.Info($"Микрофон: таймаут {NoSpeechTimeoutMs}ms без речи — возврат в ОЖИДАНИЕ.");
                         timedOut = true;
                         break;
                     }
-                    if (speechStarted)
+                    if (vad != null && speechStarted && idleMs > 50)
                     {
-                        silenceMs += 20;
-                        if (silenceMs >= silenceEndMs && speechMs >= minSpeechMs)
-                            break;
+                        pendingSeg = TryPopVad(vad);
+                        if (pendingSeg != null) break;
                     }
                     continue;
                 }
 
-                var rms = Rms16(_format!, chunk);
-                frameMsEst = Math.Max(10, chunk.Length * 1000 / Math.Max(1, _format!.AverageBytesPerSecond));
+                rawPcm.Write(chunk);
+                var floats = Pcm16ToFloat(chunk);
 
-                if (!speechStarted)
+                if (_rnnoise is { IsAvailable: true })
                 {
-                    if (rms > startRms)
+                    try { floats = _rnnoise.ProcessFloat16k(floats); }
+                    catch { /* keep raw */ }
+                }
+
+                if (vad != null)
+                {
+                    foreach (var s in floats) vadBuf.Add(s);
+                    while (vadBuf.Count >= win)
                     {
-                        speechStarted = true;
-                        idleMs = 0;
-                        silenceMs = 0;
-                        pcm.Write(chunk);
-                        speechMs += frameMsEst;
-                    }
-                    else
-                    {
-                        idleMs += frameMsEst;
-                        if (idleMs >= NoSpeechTimeoutMs)
+                        var frame = new float[win];
+                        vadBuf.CopyTo(0, frame, 0, win);
+                        vadBuf.RemoveRange(0, win);
+                        vad.AcceptWaveform(frame);
+                        if (vad.IsSpeechDetected())
                         {
-                            _log.Info($"Микрофон: таймаут {NoSpeechTimeoutMs}ms без речи — возврат в ОЖИДАНИЕ.");
-                            timedOut = true;
+                            if (!speechStarted)
+                            {
+                                speechStarted = true;
+                                idleMs = 0;
+                            }
+                            speechMs += win * 1000 / 16000;
+                        }
+                        pendingSeg = TryPopVad(vad);
+                        if (pendingSeg != null)
+                        {
+                            speechStarted = true;
                             break;
                         }
                     }
+                    if (pendingSeg != null) break;
+                    idleMs = speechStarted ? 0 : idleMs;
+                    if (!speechStarted && idleMs >= NoSpeechTimeoutMs)
+                    {
+                        timedOut = true;
+                        break;
+                    }
+                    if (speechMs >= 12000)
+                    {
+                        try { vad.Flush(); pendingSeg = TryPopVad(vad) ?? floats; } catch { pendingSeg = floats; }
+                        break;
+                    }
                     continue;
                 }
 
-                idleMs = 0;
-                pcm.Write(chunk);
-                speechMs += frameMsEst;
-                if (rms < silenceRms) silenceMs += frameMsEst;
-                else silenceMs = 0;
-
-                if (silenceMs >= silenceEndMs && speechMs >= minSpeechMs) break;
-                if (speechMs >= maxMs) break;
+                var rms = RmsFloat(floats);
+                if (!speechStarted)
+                {
+                    if (rms > 0.015f)
+                    {
+                        speechStarted = true;
+                        idleMs = 0;
+                        speechMs += floats.Length * 1000 / 16000;
+                    }
+                    else
+                    {
+                        idleMs += floats.Length * 1000 / 16000;
+                        if (idleMs >= NoSpeechTimeoutMs) { timedOut = true; break; }
+                    }
+                }
+                else
+                {
+                    speechMs += floats.Length * 1000 / 16000;
+                    if (rms < 0.010f) idleMs += floats.Length * 1000 / 16000;
+                    else idleMs = 0;
+                    if (idleMs >= 700 && speechMs >= 280) break;
+                    if (speechMs >= 12000) break;
+                }
             }
 
             if (timedOut)
             {
+                _log.Info($"Микрофон: таймаут {NoSpeechTimeoutMs}ms без речи.");
                 TimedOut?.Invoke();
                 return;
             }
 
-            if (pcm.Length < 1000)
-            {
-                _log.Info("Микрофон: нет речи — возврат в ОЖИДАНИЕ.");
-                TimedOut?.Invoke();
-                return;
-            }
-
-            // User stopped speaking — critical latency origin
-            try { App.Services.Turn.MarkSpeechEnd(); } catch { /* */ }
-            SpeechEnded?.Invoke();
-
-            var raw = pcm.ToArray();
-            var normalized = OfflineStt.NormalizePcm(raw);
-            string? text = null;
-            var engine = "";
-
-            var preferOffline = PreferOfflineStt;
-            try { preferOffline = _cfg?.Invoke().PreferOfflineStt ?? PreferOfflineStt; } catch { /* */ }
-
-            if (preferOffline)
+            if (vad != null && pendingSeg == null)
             {
                 try
                 {
-                    await OfflineStt.EnsureAsync(_log, ct);
-                    text = OfflineStt.RecognizePcm16k(normalized, _log);
+                    while (vadBuf.Count >= win)
+                    {
+                        var frame = new float[win];
+                        vadBuf.CopyTo(0, frame, 0, win);
+                        vadBuf.RemoveRange(0, win);
+                        vad.AcceptWaveform(frame);
+                    }
+                    vad.Flush();
+                    pendingSeg = TryPopVad(vad);
+                }
+                catch { /* */ }
+            }
+
+            float[] utterance;
+            if (pendingSeg is { Length: > 800 })
+                utterance = pendingSeg;
+            else if (rawPcm.Length >= 1000)
+                utterance = Pcm16ToFloat(rawPcm.ToArray());
+            else
+            {
+                _log.Info("Микрофон: нет речи — ОЖИДАНИЕ.");
+                TimedOut?.Invoke();
+                return;
+            }
+
+            try { App.Services.Turn.MarkSpeechEnd(); } catch { /* */ }
+            SpeechEnded?.Invoke();
+
+            string? text = null;
+            var engine = "";
+
+            if (preferOffline && _sherpa.IsReady)
+            {
+                try
+                {
+                    text = _sherpa.RecognizeFloat16k(utterance);
                     if (!string.IsNullOrWhiteSpace(text))
-                        engine = "vosk";
+                        engine = "gigaam-v3";
                 }
                 catch (Exception ex)
                 {
-                    _log.Info("offline_stt fail: " + ex.Message);
+                    _log.Info("gigaam fail: " + ex.Message);
                 }
             }
 
             if (string.IsNullOrWhiteSpace(text))
             {
                 _log.Info("Микрофон: распознаю через Gemini…");
-                var wav = ToWav(normalized, _format!);
+                var pcmBytes = FloatToPcm16(utterance);
+                if (_rnnoise is { IsAvailable: true })
+                {
+                    try { pcmBytes = _rnnoise.ProcessPcm16k(pcmBytes); } catch { /* */ }
+                }
+                var wav = ToWav(pcmBytes, _format!);
                 text = await _gemini.TranscribeRuAsync(wav, ct);
                 engine = "gemini";
             }
@@ -317,10 +391,65 @@ public sealed class MicGeminiListen : IDisposable
         }
         finally
         {
+            try { vad?.Dispose(); } catch { /* */ }
             CleanupCapture();
             IsListening = false;
             _armed = false;
         }
+    }
+
+    static float[]? TryPopVad(VoiceActivityDetector vad)
+    {
+        float[]? best = null;
+        while (!vad.IsEmpty())
+        {
+            var seg = vad.Front();
+            vad.Pop();
+            if (seg.Samples is { Length: > 800 })
+            {
+                if (best == null) best = seg.Samples;
+                else
+                {
+                    var m = new float[best.Length + seg.Samples.Length];
+                    Array.Copy(best, m, best.Length);
+                    Array.Copy(seg.Samples, 0, m, best.Length, seg.Samples.Length);
+                    best = m;
+                }
+            }
+        }
+        return best;
+    }
+
+    static float[] Pcm16ToFloat(byte[] pcm)
+    {
+        var n = pcm.Length / 2;
+        var f = new float[n];
+        for (var i = 0; i < n; i++)
+        {
+            short s = (short)(pcm[i * 2] | (pcm[i * 2 + 1] << 8));
+            f[i] = s / 32768f;
+        }
+        return f;
+    }
+
+    static byte[] FloatToPcm16(float[] f)
+    {
+        var dst = new byte[f.Length * 2];
+        for (var i = 0; i < f.Length; i++)
+        {
+            var v = (int)Math.Round(Math.Clamp(f[i], -1f, 1f) * 32767f);
+            dst[i * 2] = (byte)(v & 0xff);
+            dst[i * 2 + 1] = (byte)((v >> 8) & 0xff);
+        }
+        return dst;
+    }
+
+    static float RmsFloat(float[] f)
+    {
+        if (f.Length == 0) return 0;
+        double s = 0;
+        foreach (var x in f) s += x * x;
+        return (float)Math.Sqrt(s / f.Length);
     }
 
     void CleanupCapture()
@@ -331,21 +460,6 @@ public sealed class MicGeminiListen : IDisposable
             try { _capture.Dispose(); } catch { /* */ }
             _capture = null;
         }
-    }
-
-    static float Rms16(WaveFormat fmt, byte[] chunk)
-    {
-        if (fmt.BitsPerSample != 16) return 0.05f;
-        var n = chunk.Length / 2;
-        if (n <= 0) return 0;
-        double sum = 0;
-        for (var i = 0; i + 1 < chunk.Length; i += 2)
-        {
-            short s = (short)(chunk[i] | (chunk[i + 1] << 8));
-            var f = s / 32768.0;
-            sum += f * f;
-        }
-        return (float)Math.Sqrt(sum / n);
     }
 
     static byte[] ToWav(byte[] pcm, WaveFormat fmt)
@@ -368,5 +482,7 @@ public sealed class MicGeminiListen : IDisposable
         _armed = false;
         _session?.Cancel();
         CleanupCapture();
+        try { _rnnoise?.Dispose(); } catch { /* */ }
+        // Sherpa owned by AppServices — do not dispose here
     }
 }

@@ -53,6 +53,26 @@ public sealed partial class MainWindow : Window
 
     public HoloPanel.RenderPace CurrentRenderPace => Holo.Pace;
 
+    /// <summary>Selftest/gates access to the hologram panel (XAML field is otherwise private).</summary>
+    public HoloPanel HoloView => Holo;
+
+    /// <summary>First-run STT model download progress (HUD bar + caption).</summary>
+    public void SetModelDownloadProgress(string message, double fraction01)
+    {
+        var pct = (int)Math.Clamp(fraction01 * 100, 0, 100);
+        ModelProgressBar.Visibility = Visibility.Visible;
+        ModelProgressBar.Value = pct;
+        Subtitle.Text = fraction01 >= 0.999 ? "STT готов" : $"Загрузка моделей · {pct}% · {message}";
+        if (fraction01 < 0.999)
+            StatusCaption.Text = "ЗАГРУЗКА";
+        else
+        {
+            ModelProgressBar.Visibility = Visibility.Collapsed;
+            if (StatusCaption.Text == "ЗАГРУЗКА")
+                StatusCaption.Text = "ОЖИДАНИЕ";
+        }
+    }
+
     /// <summary>Selftest / parity: force pose + pin anim clock + dump hologram backbuffer.</summary>
     public void PrepareParityCapture(float yawDeg, float jaw)
     {
@@ -1529,7 +1549,7 @@ public sealed partial class MainWindow : Window
         try
         {
             var path = DiagReport.WriteDesktopZip(_s, _s.Turn, null);
-            Subtitle.Text = "Отчёт → " + Path.GetFileName(path);
+            Subtitle.Text = "Отчёт → " + System.IO.Path.GetFileName(path);
             _s.Log.Info("диагностика сохранена: " + path);
         }
         catch (Exception ex)

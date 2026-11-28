@@ -43,7 +43,8 @@ public static partial class SelfTestRunner
             cfg.Model = "";
             s.Secrets.Save(cfg);
             s.Agent.SuspendBargeHandling(true);
-            await OfflineStt.EnsureAsync(s.Log);
+            await s.Sherpa.EnsureAsync(s.Log);
+            using var rn = new RnNoiseDenoiser(s.Log);
 
             var prompts = new[]
             {
@@ -57,7 +58,7 @@ public static partial class SelfTestRunner
             for (var i = 0; i < prompts.Length; i++)
             {
                 var phrase = prompts[i];
-                L($"live_turn_latency: turn[{i}] synth+stt+gemini…");
+                L($"live_turn_latency: turn[{i}] synth+gigaam+gemini…");
                 byte[]? pcm = null;
                 try
                 {
@@ -72,17 +73,20 @@ public static partial class SelfTestRunner
                 catch (Exception ex) { L($"live_turn_latency: synth warn {ex.Message}"); }
 
                 s.Turn.Reset($"live_turn_{i}");
-                // Speech end = user finished the utterance we synthesized
                 s.Turn.MarkSpeechEnd();
 
                 string text;
                 if (pcm is { Length: > 1000 })
                 {
-                    text = OfflineStt.RecognizePcm16k(OfflineStt.NormalizePcm(pcm), s.Log);
+                    if (rn.IsAvailable)
+                    {
+                        try { pcm = rn.ProcessPcm16k(pcm); } catch { /* */ }
+                    }
+                    text = s.Sherpa.IsReady ? s.Sherpa.RecognizePcm16k(pcm) : "";
                     if (string.IsNullOrWhiteSpace(text))
-                        text = phrase; // still exercise live LLM+TTS
+                        text = phrase;
                     else
-                        s.Turn.MarkSttDone(text, "vosk");
+                        s.Turn.MarkSttDone(text, "gigaam-v3");
                 }
                 else
                 {
@@ -155,11 +159,11 @@ public static partial class SelfTestRunner
             {
                 setup?.Invoke();
                 mw.SetRenderPaceOverride(pace);
-                mw.Holo.StartFrameRecording(2500);
+                mw.HoloView.StartFrameRecording(2500);
             });
             await Task.Delay(20_000);
             FrameStatsSnapshot snap = null!;
-            await UiAsync(mw, () => snap = mw.Holo.StopFrameRecording(mode));
+            await UiAsync(mw, () => snap = mw.HoloView.StopFrameRecording(mode));
             L($"frame_pacing: {snap.Format()}");
             return snap;
         }
@@ -170,28 +174,28 @@ public static partial class SelfTestRunner
             {
                 await MeasureAsync("Idle", HoloPanel.RenderPace.Idle, () =>
                 {
-                    mw.Holo.Renderer.SetListening(false);
+                    mw.HoloView.Renderer.SetListening(false);
                 }),
                 await MeasureAsync("Listening", HoloPanel.RenderPace.Active, () =>
                 {
-                    mw.Holo.Renderer.SetListening(true);
+                    mw.HoloView.Renderer.SetListening(true);
                 }),
                 await MeasureAsync("Thinking", HoloPanel.RenderPace.Active, () =>
                 {
-                    mw.Holo.Renderer.SetListening(false);
+                    mw.HoloView.Renderer.SetListening(false);
                     // Thinking = Active without mouth drive (LLM wait)
                 }),
                 await MeasureAsync("Speaking", HoloPanel.RenderPace.Active, () =>
                 {
-                    mw.Holo.Renderer.SetListening(false);
-                    mw.Holo.Renderer.ForcePose(null, 0.4f);
+                    mw.HoloView.Renderer.SetListening(false);
+                    mw.HoloView.Renderer.ForcePose(null, 0.4f);
                 }),
             };
 
             await UiAsync(mw, () =>
             {
-                mw.Holo.Renderer.ForcePose(null, null);
-                mw.Holo.Renderer.SetListening(false);
+                mw.HoloView.Renderer.ForcePose(null, null);
+                mw.HoloView.Renderer.SetListening(false);
                 mw.SetRenderPaceOverride(null);
                 mw.RefreshRenderPace();
             });
@@ -251,25 +255,28 @@ public static partial class SelfTestRunner
 
     static async Task<int> GateSttAccuracyAsync(AppServices s, Action<string> L)
     {
-        L("stt_accuracy: starting (20 phrases × voices + noise/quiet, WER≤15%)…");
+        L("stt_accuracy: starting (GigaAM v3 primary; report vs Vosk; WER≤15%)…");
+        RnNoiseDenoiser? rn = null;
         try
         {
-            await OfflineStt.EnsureAsync(s.Log);
-            if (!OfflineStt.IsReady())
+            await s.Sherpa.EnsureAsync(s.Log);
+            if (!s.Sherpa.IsReady)
             {
-                L("FAIL stt_accuracy: vosk model missing");
+                L("FAIL stt_accuracy: GigaAM/sherpa not ready");
                 return 1;
             }
+            // Vosk retained for wake + WER comparison only
+            try { await OfflineStt.EnsureAsync(s.Log); } catch (Exception ex) { L("stt_accuracy: vosk compare skip — " + ex.Message); }
+            rn = new RnNoiseDenoiser(s.Log);
 
-            // Two Edge voices if available; else SAPI path still produces audio via SpeakToFileAsync
             var voices = new[] { EdgeTts.Voice, EdgeTts.VoiceAlt };
-            var results = new List<(string Ref, string Hyp, double Wer, string Cond)>();
+            var giga = new List<(string Ref, string Hyp, double Wer, string Cond)>();
+            var vosk = new List<double>();
 
             for (var i = 0; i < SttPhrases.Length; i++)
             {
                 var phrase = SttPhrases[i];
-                var voice = voices[i % voices.Length];
-                EdgeTts.VoiceOverride = voice;
+                EdgeTts.VoiceOverride = voices[i % voices.Length];
 
                 string? wavPath = null;
                 try { wavPath = await s.Tts.SpeakToFileAsync(phrase, CancellationToken.None); }
@@ -277,51 +284,60 @@ public static partial class SelfTestRunner
 
                 if (wavPath == null || !File.Exists(wavPath))
                 {
-                    // Fallback: generate tone-free silence PCM with embedded... can't. Skip as fail.
-                    results.Add((phrase, "", 1.0, "synth_fail"));
+                    giga.Add((phrase, "", 1.0, "synth_fail"));
+                    vosk.Add(1.0);
                     continue;
                 }
 
                 var wav = await File.ReadAllBytesAsync(wavPath);
                 if (!OfflineStt.TryStripWav(wav, out var pcm, out var rate, out var ch, out _))
                 {
-                    results.Add((phrase, "", 1.0, "wav_parse_fail"));
+                    giga.Add((phrase, "", 1.0, "wav_parse_fail"));
+                    vosk.Add(1.0);
                     continue;
                 }
                 if (rate != 16000 || ch != 1)
                     pcm = OfflineStt.ResampleTo16kMono(pcm, rate, ch);
 
-                // Alternate conditions: clean / +15dB SNR noise / quiet
-                var cond = (i % 3) switch
-                {
-                    1 => "noise15",
-                    2 => "quiet",
-                    _ => "clean",
-                };
+                var cond = (i % 3) switch { 1 => "noise15", 2 => "quiet", _ => "clean" };
                 var pcmUse = cond switch
                 {
                     "noise15" => OfflineStt.AddNoise(pcm, 15, seed: 100 + i),
                     "quiet" => OfflineStt.Quiet(pcm, 0.08),
                     _ => pcm,
                 };
+                // RNNoise before STT (same as production path)
+                if (rn.IsAvailable)
+                {
+                    try { pcmUse = rn.ProcessPcm16k(pcmUse); } catch { /* */ }
+                }
 
-                var hyp = OfflineStt.RecognizePcm16k(OfflineStt.NormalizePcm(pcmUse), s.Log);
-                var wer = OfflineStt.Wer(phrase, hyp);
-                results.Add((phrase, hyp, wer, cond));
-                L($"stt_accuracy: [{i}] cond={cond} wer={wer:P1} ref=\"{phrase}\" hyp=\"{hyp}\"");
+                var hypG = s.Sherpa.RecognizePcm16k(pcmUse);
+                var werG = OfflineStt.Wer(phrase, hypG);
+                giga.Add((phrase, hypG, werG, cond));
+                L($"stt_accuracy: [{i}] gigaam cond={cond} wer={werG:P1} ref=\"{phrase}\" hyp=\"{hypG}\"");
+
+                if (OfflineStt.IsReady())
+                {
+                    var hypV = OfflineStt.RecognizePcm16k(OfflineStt.NormalizePcm(pcmUse), s.Log);
+                    var werV = OfflineStt.Wer(phrase, hypV);
+                    vosk.Add(werV);
+                    L($"stt_accuracy: [{i}] vosk   cond={cond} wer={werV:P1} hyp=\"{hypV}\"");
+                }
             }
 
-            var meanWer = results.Average(r => r.Wer);
-            L($"stt_accuracy: mean_wer={meanWer:P2} n={results.Count}");
-            foreach (var r in results)
-                L($"stt_accuracy: detail cond={r.Cond} wer={r.Wer:F3} ref=\"{r.Ref}\" hyp=\"{r.Hyp}\"");
+            var meanG = giga.Average(r => r.Wer);
+            var meanV = vosk.Count > 0 ? vosk.Average() : -1;
+            L($"stt_accuracy: mean_wer_gigaam={meanG:P2} mean_wer_vosk={(meanV < 0 ? "n/a" : meanV.ToString("P2"))} n={giga.Count}");
+            foreach (var r in giga)
+                L($"stt_accuracy: detail engine=gigaam cond={r.Cond} wer={r.Wer:F3} ref=\"{r.Ref}\" hyp=\"{r.Hyp}\"");
 
-            if (meanWer > 0.15)
+            if (meanG > 0.15)
             {
-                L($"FAIL stt_accuracy: mean_wer={meanWer:P2} > 15%");
+                L($"FAIL stt_accuracy: mean_wer_gigaam={meanG:P2} > 15%");
                 return 1;
             }
-            L($"stt_accuracy: PASS mean_wer={meanWer:P2} n={results.Count}");
+            L($"stt_accuracy: PASS mean_wer={meanG:P2} mean_wer_gigaam={meanG:P2} mean_wer_vosk={(meanV < 0 ? "n/a" : meanV.ToString("P2"))} n={giga.Count}");
             return 0;
         }
         catch (Exception ex)
@@ -332,6 +348,7 @@ public static partial class SelfTestRunner
         finally
         {
             EdgeTts.VoiceOverride = null;
+            try { rn?.Dispose(); } catch { /* */ }
         }
     }
 }

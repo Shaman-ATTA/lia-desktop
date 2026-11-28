@@ -24,11 +24,11 @@ Head asset: Microsoft Rocketbox `Female_Adult_07` (MIT) — see `THIRD_PARTY.md`
 - Gemini: ListModels auto-pick, 404 switch, 503/429 backoff + fallback
 - Tools: files, PowerShell, Playwright, look_at_screen / screenshot (Gemini vision), mouse/keyboard
 - Dialog memory across turns (persist + «забудь» / НОВЫЙ РАЗГОВОР)
-- TTS: Edge `ru-RU-SvetlanaNeural` via C# WebSocket (Sec-MS-GEC v2) + SAPI offline fallback; STT: Windows Speech or Gemini mic
+- TTS: Edge `ru-RU-SvetlanaNeural` via C# WebSocket (Sec-MS-GEC v2) + SAPI offline fallback
+- STT: RNNoise → Silero VAD → **GigaAM v3** (sherpa-onnx, MIT) offline RU; Vosk small = wake «Лиа» only; Gemini fallback. First-run SHA256 model download + HUD (~215 MB int8)
 - Persistent daily logs under `%LOCALAPPDATA%\LiaDesktop\logs` (startup diagnostics, TTS metrics, crashes; Settings → copy `Lia-log.txt` to Desktop)
 - Low-latency TTS: speaks the first sentence while the rest synthesizes (warm Edge WS)
-- Offline wake word «Лиа» (Vosk small-ru, local model; first-run download ~45MB) — Settings toggle + sensitivity
-- Idle render throttle: ~20 fps economy in ОЖИДАНИЕ, 60 fps while speaking/listening, pause when minimized/locked
+- Idle render throttle: Idle 30 fps HW / 20 WARP-battery; Active while speaking/listening; pause when minimized/locked
 - System telemetry (CPU/GPU/RAM/net) + long-term memory + UIA desktop control
 - DPAPI-protected API key; stop: «Лиа, стоп» / **Ctrl+Alt+S**
 - Clean exit via Job Object `KILL_ON_JOB_CLOSE`

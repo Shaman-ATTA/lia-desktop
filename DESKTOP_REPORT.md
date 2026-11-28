@@ -1,16 +1,20 @@
 # Lia Desktop — ship report
 
-## v0.7.7 — field report: latency · pacing · STT · диагностика — **Latest**
+## v0.7.7 — field report: latency · pacing · GigaAM · диагностика — **Latest**
 
 (CI run id + selftest summary filled after hard-green ship.)
+
+### Hearing pipeline (license-safe)
+
+RNNoise (BSD-3) → Silero VAD (MIT) → GigaAM v3 CTC via sherpa-onnx (Apache-2.0 + MIT model) → Gemini fallback. Vosk small = wake «Лиа» only. Models download on first run (SHA256 + HUD); not in installer. No Piper / espeak-ng / Silero TTS / NC GigaAM-v1.
 
 ### New hard gates
 
 | Gate | Criteria |
 |------|----------|
-| `live_turn_latency` | median of 5 live turns speech_end→playback ≤2500ms |
+| `live_turn_latency` | median of 5 live turns speech_end→playback ≤2500ms (GigaAM path) |
 | `frame_pacing` | 20s × Idle/Listening/Thinking/Speaking; no hitch >100ms; p99 ≤2× target |
-| `stt_accuracy` | 20 RU phrases, mean WER ≤15% |
+| `stt_accuracy` | 20 RU phrases × noise/quiet, mean WER ≤15% on GigaAM; logs `mean_wer_gigaam` vs `mean_wer_vosk` |
 | `update_check` / notice+settings pixels | full HWND + noticed=True |
 
 ## v0.7.6 — обновление на месте

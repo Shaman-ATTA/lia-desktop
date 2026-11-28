@@ -63,11 +63,14 @@ public static partial class SelfTestRunner
         L($"gemini_base={baseUrl}");
         L($"live_key_present={!string.IsNullOrWhiteSpace(liveKey)}");
         void Checkpoint(string name) => L($"checkpoint: {name}");
+        VoskModelStore.ApplyEnvOverride();
+        SherpaModelStore.ApplyEnvOverride();
 
         try
         {
             // Isolate config
             var cfg = services.Secrets.Load();
+            cfg.PreferOfflineStt = true;
             cfg.Provider = "gemini";
             cfg.ApiKey = "ci-mock-key";
             cfg.Model = "gemini-2.5-flash"; // retired → flash-lite-latest via ListModels
@@ -1292,6 +1295,7 @@ public static partial class SelfTestRunner
         try
         {
             VoskModelStore.ApplyEnvOverride();
+            SherpaModelStore.ApplyEnvOverride();
             L("wake: EnsureModelAsync…");
             await wake.EnsureModelAsync();
             if (!wake.IsReady)

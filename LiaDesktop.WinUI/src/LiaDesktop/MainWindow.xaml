@@ -130,6 +130,9 @@
                      FontFamily="{StaticResource LiaUi}" FontSize="11"
                      HorizontalAlignment="Center" TextWrapping="Wrap" MaxWidth="520"
                      TextAlignment="Center"/>
+          <ProgressBar x:Name="ModelProgressBar" Width="280" Height="3" Minimum="0" Maximum="100"
+                       Visibility="Collapsed" Value="0" Margin="0,4,0,0"
+                       Foreground="{StaticResource LiaAmber}" Background="#22FF9A3C"/>
         </StackPanel>
         <Grid Grid.Row="1">
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="36">
@@ -226,7 +229,7 @@
           </Grid>
           <TextBlock Text="МИКРОФОН" Style="{StaticResource HudLabel}"/>
           <ComboBox x:Name="AudioInBox" HorizontalAlignment="Stretch"/>
-          <CheckBox x:Name="PreferOfflineSttBox" Content="Офлайн STT (Vosk) — быстрее; Gemini как запасной"
+          <CheckBox x:Name="PreferOfflineSttBox" Content="Офлайн STT (GigaAM) — быстрее; Gemini как запасной"
                     Foreground="{StaticResource LiaMuted}" Margin="0,4,0,0" IsChecked="True"/>
           <TextBlock Text="РАБОЧАЯ ПАПКА" Style="{StaticResource HudLabel}"/>
           <TextBox x:Name="WorkspaceBox" Style="{StaticResource HudLineInput}"/>

@@ -1,12 +1,11 @@
 # Changelog
 
-## v0.7.7 — field report: latency · frame pacing · STT · диагностика
+## v0.7.7 — field report: latency · pacing · GigaAM STT · диагностика
 
-- **Responsiveness:** per-turn marks (wake / speech_end / STT / first token / text_ready / first TTS / playback) → journal + `perf.log`. First GitHub update check deferred ~90s; telemetry off UI/render threads; Edge+Vosk warm at startup. Gate `live_turn_latency`: 5 live turns, median speech_end→playback ≤2500ms.
-- **Animation:** Idle 30 fps on hardware GPU (20 fps economy on WARP/battery); Idle→Active instant on wake/speech; PDH/telemetry never on render Tick. Gate `frame_pacing`: 20s Idle/Listening/Thinking/Speaking — fail hitch >100ms or p99 >2× target.
-- **Hearing:** mic device picker; 16 kHz capture + AGC; Vosk full-vocab offline STT default, Gemini fallback; VAD tuned. Gate `stt_accuracy`: 20 RU phrases × 2 voices + noise/quiet, mean WER ≤15%.
-- **Диагностика:** Settings show last-turn timings + FPS; «Сохранить отчёт» → Desktop zip (logs, perf.log, sanitized settings, hardware).
-- Also: full-window `update_check.png` / `update_settings.png` proof (from prior 0.7.7 WIP). Head / materials / lip sync untouched.
+- **Responsiveness:** per-turn marks → journal + `perf.log`; update poll ~90s; telemetry off UI/render; Edge warm. Gate `live_turn_latency`: median of 5 ≤2500ms speech_end→playback (GigaAM path).
+- **Animation:** Idle 30 fps HW / 20 WARP-battery; Idle→Active instant; `frame_pacing` 20s×4 modes.
+- **Hearing:** **GigaAM v3** via sherpa-onnx (MIT model, Apache-2.0 runtime) + **Silero VAD** + **RNNoise**; Vosk **wake-only**; Gemini fallback; mic picker; first-run SHA256 download + HUD progress. Gate `stt_accuracy` on GigaAM (WER≤15%) and **reports mean_wer_gigaam vs mean_wer_vosk**.
+- **Диагностика:** Settings timings/FPS + «Сохранить отчёт» zip. Full-window `update_check`/`update_settings`. Head / materials / lip sync untouched.
 
 
 ## v0.7.6 — обновление на месте
