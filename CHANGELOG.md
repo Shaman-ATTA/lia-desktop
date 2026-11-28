@@ -2,7 +2,8 @@
 
 ## v0.7.8 — TTS tail latency · Settings update notice
 
-- **TTS:** keep-alive Edge WebSocket after each sentence; hedged second connect if no first byte in 700 ms; SAPI race starts at ~1 s without cancelling Edge (slow Edge can still win). Logs `t_tts_connect` / `t_first_byte` per turn.
+- **TTS:** keep-alive Edge WebSocket after each sentence; hedged second connect if no first byte in 700 ms; SAPI race starts at ~1 s without cancelling Edge (slow Edge can still win). Per turn logs `t_text_ready` / `t_tts_connect` / `t_first_byte` / `t_playback_start` / `engine`.
+- **frame_pacing:** hard hitch≤100 ms; remesure logs both attempts and never softens — Speaking first hitch fails unless a parallel control timer logs CI preemption.
 - **Gate:** `live_turn_latency` — **10** turns; median ≤2500 ms **and** every turn ≤3500 ms.
 - **Update UI:** dock banner hidden while Settings open; inline notice in ОБНОВЛЕНИЯ. `update_settings` asserts «Текущая версия» visible and not occluded.
 

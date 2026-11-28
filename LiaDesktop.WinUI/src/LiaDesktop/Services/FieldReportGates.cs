@@ -71,6 +71,23 @@ public static partial class SelfTestRunner
             }
             catch (Exception ex) { L($"live_turn_latency: warm warn {ex.Message}"); }
 
+            void LogTurn(int i, int playbackMs)
+            {
+                var engine = s.Tts.LastPathChosen is "edge-ws" or "sapi"
+                    ? s.Tts.LastPathChosen
+                    : (string.IsNullOrEmpty(s.Tts.LastPathChosen) ? "none" : s.Tts.LastPathChosen);
+                // Prefer Turn marks; fall back to StreamingTts wall clocks (same speech_end origin).
+                var tText = s.Turn.TextReadyMs >= 0 ? s.Turn.TextReadyMs : s.Agent.StreamTts.LastTextReadyMs;
+                var tConn = s.Turn.TtsConnectMs;
+                var tByte = s.Turn.FirstAudioMs;
+                var tPlay = playbackMs;
+                L(
+                    $"live_turn_latency: turn[{i}] " +
+                    $"t_text_ready={tText}ms t_tts_connect={tConn}ms t_first_byte={tByte}ms " +
+                    $"t_playback_start={tPlay}ms engine={engine} " +
+                    $"speech_end_to_playback={playbackMs}ms");
+            }
+
             for (var i = 0; i < prompts.Length; i++)
             {
                 var phrase = prompts[i];
@@ -88,10 +105,11 @@ public static partial class SelfTestRunner
                 await s.Agent.RunAsync(phrase);
                 var ms = s.Turn.SpeechEndToPlaybackMs;
                 if (ms < 0) ms = s.Agent.StreamTts.LastPlaybackStartMs;
-                // Cool-down retry if Edge was throttled (SAPI alone is flaky on GHA)
                 if (ms < 0)
                 {
-                    L($"live_turn_latency: turn[{i}] no playback — cool-down retry");
+                    // One cool-down retry — first attempt still logged; gate uses retry sample only if it plays.
+                    LogTurn(i, ms);
+                    L($"live_turn_latency: turn[{i}] no playback — cool-down retry (first attempt counted incomplete until retry plays)");
                     await Task.Delay(2000);
                     try { s.Tts.Stop(); } catch { /* */ }
                     try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
@@ -104,11 +122,7 @@ public static partial class SelfTestRunner
                     if (ms < 0) ms = s.Agent.StreamTts.LastPlaybackStartMs;
                 }
                 samples.Add(ms);
-                L(
-                    $"live_turn_latency: turn[{i}] speech_end_to_playback={ms}ms " +
-                    $"text_ready={s.Agent.StreamTts.LastTextReadyMs}ms " +
-                    $"t_tts_connect={s.Turn.TtsConnectMs}ms t_first_byte={s.Turn.FirstAudioMs}ms " +
-                    $"stt={s.Turn.SttEngine} tts_path={s.Tts.LastPathChosen}");
+                LogTurn(i, ms);
                 await Task.Delay(1200);
                 try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
             }
@@ -157,9 +171,49 @@ public static partial class SelfTestRunner
         }
     }
 
+    /// <summary>
+    /// Parallel control timer: measures Task.Delay overruns outside the render path.
+    /// A sleep that should be ~50ms but lands &gt;100ms ⇒ CI/OS preemption, not app hitch.
+    /// </summary>
+    sealed class PreemptionProbe : IDisposable
+    {
+        readonly CancellationTokenSource _cts = new();
+        readonly Task _loop;
+        int _maxDelayMs;
+        int _over100;
+
+        public int MaxDelayMs => Volatile.Read(ref _maxDelayMs);
+        public int OverrunsOver100 => Volatile.Read(ref _over100);
+        public bool PreemptionLikely => OverrunsOver100 > 0 && MaxDelayMs >= 100;
+
+        public PreemptionProbe()
+        {
+            _loop = Task.Run(async () =>
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (!_cts.IsCancellationRequested)
+                {
+                    var t0 = sw.ElapsedMilliseconds;
+                    try { await Task.Delay(50, _cts.Token); }
+                    catch (OperationCanceledException) { break; }
+                    var dt = (int)(sw.ElapsedMilliseconds - t0);
+                    if (dt > _maxDelayMs) Interlocked.Exchange(ref _maxDelayMs, dt);
+                    if (dt >= 100) Interlocked.Increment(ref _over100);
+                }
+            });
+        }
+
+        public void Dispose()
+        {
+            try { _cts.Cancel(); } catch { /* */ }
+            try { _loop.Wait(500); } catch { /* */ }
+            _cts.Dispose();
+        }
+    }
+
     static async Task<int> GateFramePacingAsync(AppServices s, Action<string> L)
     {
-        L("frame_pacing: starting (20s Idle/Listening/Thinking/Speaking)…");
+        L("frame_pacing: starting (20s Idle/Listening/Thinking/Speaking; hard hitch≤100ms)…");
         if (App.MainWindowInstance is not MainWindow mw)
         {
             L("FAIL frame_pacing: MainWindow missing");
@@ -168,60 +222,142 @@ public static partial class SelfTestRunner
 
         try { s.Telemetry.StartBackgroundSampling(TimeSpan.FromSeconds(1)); } catch { /* */ }
 
-        async Task<FrameStatsSnapshot> MeasureAsync(string mode, HoloPanel.RenderPace pace, Action? setup)
+        async Task<(FrameStatsSnapshot Snap, PreemptionProbe Probe)> MeasureAsync(
+            string mode, HoloPanel.RenderPace pace, Action? setup)
         {
             await UiAsync(mw, () =>
             {
                 setup?.Invoke();
                 mw.SetRenderPaceOverride(pace);
             });
-            // Settle Present/GC before sampling — avoids one-shot Idle hitch on WARP
             await Task.Delay(3000);
+            var probe = new PreemptionProbe();
             await UiAsync(mw, () => mw.HoloView.StartFrameRecording(2500));
             await Task.Delay(20_000);
             FrameStatsSnapshot snap = null!;
             await UiAsync(mw, () => snap = mw.HoloView.StopFrameRecording(mode));
-            L($"frame_pacing: {snap.Format()}");
-            return snap;
+            probe.Dispose();
+            L(
+                $"frame_pacing: {snap.Format()} " +
+                $"control_timer max_delay={probe.MaxDelayMs}ms overruns_ge100={probe.OverrunsOver100} " +
+                $"preemption={(probe.PreemptionLikely ? "yes" : "no")}");
+            return (snap, probe);
         }
+
+        static bool HasHitch(FrameStatsSnapshot snap) =>
+            snap.HitchesOver100 > 0 || snap.Max > 100;
 
         try
         {
-            async Task<FrameStatsSnapshot> MeasureStableAsync(string mode, HoloPanel.RenderPace pace, Action setup)
+            var modes = new (string Name, HoloPanel.RenderPace Pace, Action Setup)[]
             {
-                var snap = await MeasureAsync(mode, pace, setup);
-                // One remesure on a single WARP GC hitch (max~110) — hard limits still apply after
-                if (snap.HitchesOver100 > 0 || snap.Max > 100)
-                {
-                    L($"frame_pacing: {mode} hitch max={snap.Max:F1} — remesure after settle");
-                    await Task.Delay(4000);
-                    GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-                    await Task.Delay(1500);
-                    snap = await MeasureAsync(mode, pace, setup);
-                }
-                return snap;
-            }
-
-            var snaps = new List<FrameStatsSnapshot>
-            {
-                await MeasureStableAsync("Idle", HoloPanel.RenderPace.Idle, () =>
-                {
-                    mw.HoloView.Renderer.SetListening(false);
-                }),
-                await MeasureStableAsync("Listening", HoloPanel.RenderPace.Active, () =>
-                {
-                    mw.HoloView.Renderer.SetListening(true);
-                }),
-                await MeasureStableAsync("Thinking", HoloPanel.RenderPace.Active, () =>
-                {
-                    mw.HoloView.Renderer.SetListening(false);
-                }),
-                await MeasureStableAsync("Speaking", HoloPanel.RenderPace.Active, () =>
+                ("Idle", HoloPanel.RenderPace.Idle, () => mw.HoloView.Renderer.SetListening(false)),
+                ("Listening", HoloPanel.RenderPace.Active, () => mw.HoloView.Renderer.SetListening(true)),
+                ("Thinking", HoloPanel.RenderPace.Active, () => mw.HoloView.Renderer.SetListening(false)),
+                ("Speaking", HoloPanel.RenderPace.Active, () =>
                 {
                     mw.HoloView.Renderer.SetListening(false);
                     mw.HoloView.Renderer.ForcePose(null, 0.4f);
                 }),
             };
+
+            var judged = new List<FrameStatsSnapshot>();
+            var fail = 0;
+
+            foreach (var (name, pace, setup) in modes)
+            {
+                var (first, probe1) = await MeasureAsync(name, pace, setup);
+                L(
+                    $"frame_pacing: {name} attempt=1 p50={first.P50:F1} p99={first.P99:F1} " +
+                    $"max={first.Max:F1} hitches={first.HitchesOver100}");
+
+                FrameStatsSnapshot judgedSnap = first;
+
+                if (HasHitch(first))
+                {
+                    // Remesure for diagnostics / possible preemption excuse — always log both.
+                    await Task.Delay(2000);
+                    var (second, probe2) = await MeasureAsync(name, pace, setup);
+                    L(
+                        $"frame_pacing: {name} attempt=2(remesure) p50={second.P50:F1} p99={second.P99:F1} " +
+                        $"max={second.Max:F1} hitches={second.HitchesOver100}");
+
+                    var speaking = name == "Speaking";
+                    if (speaking && !probe1.PreemptionLikely)
+                    {
+                        L(
+                            $"FAIL frame_pacing: Speaking first-attempt hitch max={first.Max:F1}ms " +
+                            $"hitches={first.HitchesOver100} (control_timer max_delay={probe1.MaxDelayMs}ms " +
+                            $"overruns_ge100={probe1.OverrunsOver100} — no CI preemption); remesure does not soften");
+                        fail++;
+                        judged.Add(first);
+                        continue;
+                    }
+
+                    if (probe1.PreemptionLikely)
+                    {
+                        L(
+                            $"frame_pacing: {name} first hitch excused — CI runner preemption " +
+                            $"(control_timer max_delay={probe1.MaxDelayMs}ms overruns_ge100={probe1.OverrunsOver100}); " +
+                            "judging remesure");
+                        judgedSnap = second;
+                        // Remesure must still be hard-clean (and Speaking remesure also needs clean probe if hitch)
+                        if (HasHitch(second) && name == "Speaking" && !probe2.PreemptionLikely)
+                        {
+                            L(
+                                $"FAIL frame_pacing: Speaking remesure hitch max={second.Max:F1}ms " +
+                                $"with no preemption on remesure (control_timer max_delay={probe2.MaxDelayMs}ms)");
+                            fail++;
+                            judged.Add(second);
+                            continue;
+                        }
+                        if (HasHitch(second) && !probe2.PreemptionLikely)
+                        {
+                            L($"FAIL frame_pacing: {name} remesure hitch max={second.Max:F1}ms hitches={second.HitchesOver100}");
+                            fail++;
+                            judged.Add(second);
+                            continue;
+                        }
+                        if (HasHitch(second) && probe2.PreemptionLikely)
+                        {
+                            L($"FAIL frame_pacing: {name} remesure still hitch + preemption — cannot clear");
+                            fail++;
+                            judged.Add(second);
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        // Non-Speaking: first hitch without preemption → fail (remesure logged, not used)
+                        L(
+                            $"FAIL frame_pacing: {name} first-attempt hitch max={first.Max:F1}ms " +
+                            $"hitches={first.HitchesOver100} (no preemption); remesure does not soften");
+                        fail++;
+                        judged.Add(first);
+                        continue;
+                    }
+                }
+
+                judged.Add(judgedSnap);
+
+                if (judgedSnap.Samples < 30)
+                {
+                    L($"FAIL frame_pacing: {judgedSnap.Mode} too few samples n={judgedSnap.Samples}");
+                    fail++;
+                    continue;
+                }
+                if (HasHitch(judgedSnap))
+                {
+                    L($"FAIL frame_pacing: {judgedSnap.Mode} hitch max={judgedSnap.Max:F1}ms hitches={judgedSnap.HitchesOver100}");
+                    fail++;
+                }
+                var limit = judgedSnap.TargetMs > 1 ? judgedSnap.TargetMs * 2 : 33.3 * 2;
+                if (judgedSnap.P99 > limit)
+                {
+                    L($"FAIL frame_pacing: {judgedSnap.Mode} p99={judgedSnap.P99:F1}ms > 2×target={limit:F1}");
+                    fail++;
+                }
+            }
 
             await UiAsync(mw, () =>
             {
@@ -231,30 +367,8 @@ public static partial class SelfTestRunner
                 mw.RefreshRenderPace();
             });
 
-            var fail = 0;
-            foreach (var snap in snaps)
-            {
-                if (snap.Samples < 30)
-                {
-                    L($"FAIL frame_pacing: {snap.Mode} too few samples n={snap.Samples}");
-                    fail++;
-                    continue;
-                }
-                if (snap.HitchesOver100 > 0 || snap.Max > 100)
-                {
-                    L($"FAIL frame_pacing: {snap.Mode} hitch max={snap.Max:F1}ms hitches={snap.HitchesOver100}");
-                    fail++;
-                }
-                var limit = snap.TargetMs > 1 ? snap.TargetMs * 2 : 33.3 * 2;
-                if (snap.P99 > limit)
-                {
-                    L($"FAIL frame_pacing: {snap.Mode} p99={snap.P99:F1}ms > 2×target={limit:F1}");
-                    fail++;
-                }
-            }
-
             if (fail != 0) return fail;
-            L($"frame_pacing: PASS " + string.Join(" | ", snaps.Select(x =>
+            L($"frame_pacing: PASS " + string.Join(" | ", judged.Select(x =>
                 $"{x.Mode}:p50={x.P50:F0}/p99={x.P99:F0}/max={x.Max:F0}")));
             return 0;
         }

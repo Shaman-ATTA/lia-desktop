@@ -494,8 +494,12 @@ jobs:
               if ($txt -notmatch 'live_turn_latency: PASS') { throw "selftest missing live_turn_latency PASS (live key present)" }
               if ($txt -notmatch 'live_turn_latency: PASS.*median=') { throw "selftest live_turn_latency missing median=" }
               if ($txt -notmatch 'live_turn_latency: PASS.*max=') { throw "selftest live_turn_latency missing max=" }
+              if ($txt -notmatch 't_text_ready=') { throw "selftest missing t_text_ready= per-turn marks" }
               if ($txt -notmatch 't_tts_connect=') { throw "selftest missing t_tts_connect= per-turn marks" }
               if ($txt -notmatch 't_first_byte=') { throw "selftest missing t_first_byte= per-turn marks" }
+              if ($txt -notmatch 't_playback_start=') { throw "selftest missing t_playback_start= per-turn marks" }
+              if ($txt -notmatch 'engine=') { throw "selftest missing engine= (edge-ws|sapi) per-turn" }
+              if ($txt -notmatch 'control_timer') { throw "selftest missing frame_pacing control_timer (preemption probe)" }
             } else {
               if ($txt -notmatch 'vision_live: SKIP') { Write-Warning "vision_live skipped (no key)" }
               if ($txt -notmatch 'live_turn_latency: SKIP') { Write-Warning "live_turn_latency skipped (no key)" }
@@ -943,8 +947,8 @@ jobs:
           NOTES=$(cat <<'EOF'
           Lia Desktop **v0.7.8** — TTS tail latency · Settings update notice · GigaAM
 
-          - TTS: keep-alive Edge WS + hedge @700ms + SAPI ru fallback if no first byte ~2.2s; marks t_tts_connect / t_first_byte
-          - live_turn_latency: 10 turns, median≤2500ms AND max≤3500ms (stricter)
+          - TTS: keep-alive Edge WS + hedge @700ms + SAPI race (Edge not cancelled); marks t_text_ready/t_tts_connect/t_first_byte/t_playback_start/engine
+          - live_turn_latency: 10 turns, median≤2500ms AND max≤3500ms (stricter); frame_pacing hard (remesure does not soften Speaking hitch)
           - Update banner hidden while Settings open (inline notice); update_settings asserts «Текущая версия» not occluded
           - GigaAM/Silero/RNNoise pipeline retained; all prior gates hard
           EOF
@@ -981,8 +985,8 @@ jobs:
           NOTES=$(cat <<'EOF'
           Lia Desktop **v0.7.8** — TTS tail latency · Settings update notice · GigaAM
 
-          - TTS: keep-alive Edge WS + hedge @700ms + SAPI ru fallback if no first byte ~2.2s; marks t_tts_connect / t_first_byte
-          - live_turn_latency: 10 turns, median≤2500ms AND max≤3500ms (stricter)
+          - TTS: keep-alive Edge WS + hedge @700ms + SAPI race (Edge not cancelled); marks t_text_ready/t_tts_connect/t_first_byte/t_playback_start/engine
+          - live_turn_latency: 10 turns, median≤2500ms AND max≤3500ms (stricter); frame_pacing hard (remesure does not soften Speaking hitch)
           - Update banner hidden while Settings open (inline notice); update_settings asserts «Текущая версия» not occluded
           - GigaAM/Silero/RNNoise pipeline retained; all prior gates hard
           EOF
