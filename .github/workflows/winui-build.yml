@@ -103,11 +103,11 @@ jobs:
         shell: pwsh
         run: |
           if (Get-Command 7z -ErrorAction SilentlyContinue) {
-            7z a -tzip -mx=9 LiaDesktop-0.7.7-win-x64.zip ".\publish\LiaDesktop\*" | Out-Host
+            7z a -tzip -mx=9 LiaDesktop-0.7.8-win-x64.zip ".\publish\LiaDesktop\*" | Out-Host
           } else {
-            Compress-Archive -Path publish/LiaDesktop/* -DestinationPath LiaDesktop-0.7.7-win-x64.zip -CompressionLevel Optimal -Force
+            Compress-Archive -Path publish/LiaDesktop/* -DestinationPath LiaDesktop-0.7.8-win-x64.zip -CompressionLevel Optimal -Force
           }
-          Get-Item LiaDesktop-0.7.7-win-x64.zip | Format-List Name,Length
+          Get-Item LiaDesktop-0.7.8-win-x64.zip | Format-List Name,Length
 
       - name: Build Inno Setup installer
         shell: pwsh
@@ -120,13 +120,13 @@ jobs:
           if (-not $iscc) { throw "ISCC.exe not found" }
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           & $iscc /Q installer\LiaDesktop.iss
-          $setup = Get-Item artifacts\LiaDesktop-0.7.7-setup.exe
-          Copy-Item $setup.FullName .\LiaDesktop-0.7.7-setup.exe -Force
+          $setup = Get-Item artifacts\LiaDesktop-0.7.8-setup.exe
+          Copy-Item $setup.FullName .\LiaDesktop-0.7.8-setup.exe -Force
           $setup | Format-List Name,Length
-          $zip = Get-Item LiaDesktop-0.7.7-win-x64.zip
+          $zip = Get-Item LiaDesktop-0.7.8-win-x64.zip
           Write-Host ("SIZES zip={0:N0} setup={1:N0}" -f $zip.Length,$setup.Length)
 
-      - name: Build update e2e payload installer (v0.7.8 bits)
+      - name: Build update e2e payload installer (v0.7.9 bits)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -148,7 +148,7 @@ jobs:
             /p:AppxPackage=false `
             /p:GenerateAppxPackageOnBuild=false `
             /p:PublishReadyToRun=false `
-            /p:Version=0.7.8 `
+            /p:Version=0.7.9 `
             /p:PublishDir="$out\" `
             /p:PublishProtocol=FileSystem `
             /v:m
@@ -157,16 +157,16 @@ jobs:
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          & $iscc /Q "/DMyAppVersion=0.7.8" "/DMyAppPublishDir=..\publish-update\LiaDesktop" installer\LiaDesktop.iss
-          Copy-Item artifacts\LiaDesktop-0.7.8-setup.exe .\LiaDesktop-0.7.8-setup.exe -Force
-          Get-Item .\LiaDesktop-0.7.8-setup.exe | Format-List Name,Length
+          & $iscc /Q "/DMyAppVersion=0.7.9" "/DMyAppPublishDir=..\publish-update\LiaDesktop" installer\LiaDesktop.iss
+          Copy-Item artifacts\LiaDesktop-0.7.9-setup.exe .\LiaDesktop-0.7.9-setup.exe -Force
+          Get-Item .\LiaDesktop-0.7.9-setup.exe | Format-List Name,Length
 
       - name: SHA256SUMS for release assets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $lines = @()
-          foreach ($f in @('LiaDesktop-0.7.7-setup.exe','LiaDesktop-0.7.7-win-x64.zip')) {
+          foreach ($f in @('LiaDesktop-0.7.8-setup.exe','LiaDesktop-0.7.8-win-x64.zip')) {
             if (-not (Test-Path $f)) { throw "missing $f for SHA256SUMS" }
             $h = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLowerInvariant()
             $lines += "$h  $f"
@@ -360,8 +360,8 @@ jobs:
         env:
           # Optional — absent secrets are empty; never echo the value
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          LIA_SETUP_EXE: ${{ github.workspace }}/LiaDesktop-0.7.7-setup.exe
-          LIA_UPDATE_E2E_SETUP: ${{ github.workspace }}/LiaDesktop-0.7.8-setup.exe
+          LIA_SETUP_EXE: ${{ github.workspace }}/LiaDesktop-0.7.8-setup.exe
+          LIA_UPDATE_E2E_SETUP: ${{ github.workspace }}/LiaDesktop-0.7.9-setup.exe
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = Join-Path $PWD 'publish/LiaDesktop/LiaDesktop.exe'
@@ -493,6 +493,9 @@ jobs:
               if ($txt -notmatch 'PASS vision_live') { throw "selftest missing vision_live PASS (live key present)" }
               if ($txt -notmatch 'live_turn_latency: PASS') { throw "selftest missing live_turn_latency PASS (live key present)" }
               if ($txt -notmatch 'live_turn_latency: PASS.*median=') { throw "selftest live_turn_latency missing median=" }
+              if ($txt -notmatch 'live_turn_latency: PASS.*max=') { throw "selftest live_turn_latency missing max=" }
+              if ($txt -notmatch 't_tts_connect=') { throw "selftest missing t_tts_connect= per-turn marks" }
+              if ($txt -notmatch 't_first_byte=') { throw "selftest missing t_first_byte= per-turn marks" }
             } else {
               if ($txt -notmatch 'vision_live: SKIP') { Write-Warning "vision_live skipped (no key)" }
               if ($txt -notmatch 'live_turn_latency: SKIP') { Write-Warning "live_turn_latency skipped (no key)" }
@@ -878,7 +881,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $setup = Join-Path $PWD 'LiaDesktop-0.7.7-setup.exe'
+          $setup = Join-Path $PWD 'LiaDesktop-0.7.8-setup.exe'
           if (-not (Test-Path $setup)) { throw "setup missing" }
           $dir = Join-Path $env:LOCALAPPDATA 'LiaDesktop-smoke'
           if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
@@ -904,8 +907,8 @@ jobs:
         with:
           name: winui-smoke-${{ github.run_id }}
           path: |
-            LiaDesktop-0.7.7-win-x64.zip
-            LiaDesktop-0.7.7-setup.exe
+            LiaDesktop-0.7.8-win-x64.zip
+            LiaDesktop-0.7.8-setup.exe
             SHA256SUMS
             update_check.png
             update_settings.png
@@ -938,12 +941,12 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           NOTES=$(cat <<'EOF'
-          Lia Desktop **v0.7.7** — отзывчивость · плавность · GigaAM · диагностика
+          Lia Desktop **v0.7.8** — TTS tail latency · Settings update notice · GigaAM
 
-          - Медленные ответы: тайминги хода + perf.log; прогрев Edge/GigaAM; автообновление ~90 с; гейт live_turn_latency (медиана ≤2500 мс на GigaAM)
-          - Подвисания: телеметрия вне UI/render; Idle 30 fps GPU / 20 WARP; гейт frame_pacing
-          - Слух: RNNoise → Silero VAD → GigaAM v3 (sherpa-onnx, MIT); Vosk только wake; Gemini запасной; first-run SHA256 + HUD; гейт stt_accuracy (WER≤15%, mean_wer_gigaam vs vosk)
-          - Диагностика: тайминги/FPS + zip-отчёт; update_check/settings полный HWND; THIRD_PARTY_NOTICES (без GPL/NC)
+          - TTS: keep-alive Edge WS + hedge @700ms + SAPI ru fallback if no first byte ~2.2s; marks t_tts_connect / t_first_byte
+          - live_turn_latency: 10 turns, median≤2500ms AND max≤3500ms (stricter)
+          - Update banner hidden while Settings open (inline notice); update_settings asserts «Текущая версия» not occluded
+          - GigaAM/Silero/RNNoise pipeline retained; all prior gates hard
           EOF
           )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -951,7 +954,7 @@ jobs:
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Lia Desktop $TAG" --notes "$NOTES"
           fi
-          for f in LiaDesktop-0.7.7-win-x64.zip LiaDesktop-0.7.7-setup.exe SHA256SUMS \
+          for f in LiaDesktop-0.7.8-win-x64.zip LiaDesktop-0.7.8-setup.exe SHA256SUMS \
                    desktop_winui_front.png desktop_winui_threequarter.png desktop_winui_profile.png \
                    desktop_winui_speaking.png desktop_winui_eyes.png desktop_winui_rings.png desktop_winui_hud.png \
                    desktop_winui_front_1080.png desktop_winui_front_4k.png layout_window_max.png selftest.txt \
@@ -968,26 +971,26 @@ jobs:
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           echo "RELEASE_URL=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
 
-      - name: Mirror + publish Latest v0.7.7 on main pushes
+      - name: Mirror + publish Latest v0.7.8 on main pushes
         if: success() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          TAG=v0.7.7
+          TAG=v0.7.8
           NOTES=$(cat <<'EOF'
-          Lia Desktop **v0.7.7** — отзывчивость · плавность · GigaAM · диагностика
+          Lia Desktop **v0.7.8** — TTS tail latency · Settings update notice · GigaAM
 
-          - Медленные ответы: тайминги хода + perf.log; прогрев Edge/GigaAM; автообновление ~90 с; гейт live_turn_latency (медиана ≤2500 мс на GigaAM)
-          - Подвисания: телеметрия вне UI/render; Idle 30 fps GPU / 20 WARP; гейт frame_pacing
-          - Слух: RNNoise → Silero VAD → GigaAM v3 (sherpa-onnx, MIT); Vosk только wake; Gemini запасной; first-run SHA256 + HUD; гейт stt_accuracy (WER≤15%, mean_wer_gigaam vs vosk)
-          - Диагностика: тайминги/FPS + zip-отчёт; update_check/settings полный HWND; THIRD_PARTY_NOTICES (без GPL/NC)
+          - TTS: keep-alive Edge WS + hedge @700ms + SAPI ru fallback if no first byte ~2.2s; marks t_tts_connect / t_first_byte
+          - live_turn_latency: 10 turns, median≤2500ms AND max≤3500ms (stricter)
+          - Update banner hidden while Settings open (inline notice); update_settings asserts «Текущая версия» not occluded
+          - GigaAM/Silero/RNNoise pipeline retained; all prior gates hard
           EOF
           )
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Lia Desktop $TAG" --notes "$NOTES"
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "Lia Desktop $TAG" --notes "$NOTES" || true
-          for f in LiaDesktop-0.7.7-win-x64.zip LiaDesktop-0.7.7-setup.exe SHA256SUMS update_check.png update_settings.png desktop_winui_front.png desktop_winui_threequarter.png desktop_winui_profile.png desktop_winui_speaking.png desktop_winui_eyes.png desktop_winui_rings.png desktop_winui_hud.png desktop_winui_front_1080.png desktop_winui_front_4k.png layout_window_max.png selftest.txt tasklist_after.txt vision_test.png sample_log.txt layout_*.png; do
+          for f in LiaDesktop-0.7.8-win-x64.zip LiaDesktop-0.7.8-setup.exe SHA256SUMS update_check.png update_settings.png desktop_winui_front.png desktop_winui_threequarter.png desktop_winui_profile.png desktop_winui_speaking.png desktop_winui_eyes.png desktop_winui_rings.png desktop_winui_hud.png desktop_winui_front_1080.png desktop_winui_front_4k.png layout_window_max.png selftest.txt tasklist_after.txt vision_test.png sample_log.txt layout_*.png; do
             for m in $f; do
               [ -f "$m" ] && gh release upload "$TAG" "$m" --repo "$GITHUB_REPOSITORY" --clobber || true
             done

@@ -245,6 +245,8 @@
           <TextBlock Text="ОБНОВЛЕНИЯ" Style="{StaticResource HudLabel}" Margin="0,8,0,0"/>
           <TextBlock x:Name="UpdateVersionLine" Text="Текущая версия —"
                      Foreground="{StaticResource LiaMuted}" FontSize="11"/>
+          <TextBlock x:Name="UpdateInlineNotice" Visibility="Collapsed"
+                     Foreground="{StaticResource LiaAmber}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
           <CheckBox x:Name="AutoUpdateBox" Content="Проверять обновления автоматически"
                     Foreground="{StaticResource LiaMuted}" Margin="0,4,0,0" IsChecked="True"/>
           <Button x:Name="CheckUpdatesButton" Content="Проверить сейчас" Click="CheckUpdates_Click"

@@ -1187,13 +1187,70 @@ public sealed partial class MainWindow : Window
         await _s.Agent.RunAsync(text);
     }
 
+    UpdateInfo? _pendingUpdateUi;
+
     public void ShowUpdateBanner(UpdateInfo info)
     {
+        _pendingUpdateUi = info;
         UpdateBannerText.Text = $"Доступно обновление {info.Tag}";
         UpdateBannerProgress.Visibility = Visibility.Collapsed;
-        UpdateBanner.Visibility = Visibility.Visible;
-        UpdateBanner.UpdateLayout();
+        SyncUpdateNoticeUi();
+    }
+
+    /// <summary>
+    /// Banner lives above the dock; hide it while Settings is open so it cannot cover
+    /// «Текущая версия» — show the same notice inline in the Updates section instead.
+    /// </summary>
+    void SyncUpdateNoticeUi()
+    {
+        var settingsOpen = SettingsOverlay.Visibility == Visibility.Visible;
+        if (_pendingUpdateUi != null)
+        {
+            var msg = $"Доступно обновление {_pendingUpdateUi.Tag}";
+            UpdateBannerText.Text = msg;
+            if (settingsOpen)
+            {
+                UpdateBanner.Visibility = Visibility.Collapsed;
+                UpdateInlineNotice.Text = msg + " — нажмите «Обновить» после закрытия настроек или «Проверить сейчас».";
+                UpdateInlineNotice.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                UpdateInlineNotice.Visibility = Visibility.Collapsed;
+                UpdateBanner.Visibility = Visibility.Visible;
+                UpdateBanner.UpdateLayout();
+            }
+        }
+        else
+        {
+            UpdateBanner.Visibility = Visibility.Collapsed;
+            UpdateInlineNotice.Visibility = Visibility.Collapsed;
+        }
         Root.UpdateLayout();
+    }
+
+    public bool IsUpdateInlineNoticeVisible => UpdateInlineNotice.Visibility == Visibility.Visible;
+
+    public string UpdateInlineNoticeText => UpdateInlineNotice.Text ?? "";
+
+    /// <summary>Bounds of «Текущая версия» line (DIP) for occlusion checks.</summary>
+    public bool TryGetUpdateVersionLineBounds(out double x, out double y, out double w, out double h)
+    {
+        x = y = w = h = 0;
+        if (SettingsOverlay.Visibility != Visibility.Visible) return false;
+        UpdateVersionLine.UpdateLayout();
+        w = UpdateVersionLine.ActualWidth;
+        h = UpdateVersionLine.ActualHeight;
+        if (w < 8 || h < 8) return false;
+        try
+        {
+            var t = UpdateVersionLine.TransformToVisual(Root);
+            var p = t.TransformPoint(new Windows.Foundation.Point(0, 0));
+            x = p.X;
+            y = p.Y;
+        }
+        catch { return false; }
+        return true;
     }
 
     /// <summary>Selftest: is the update HUD notice visible?</summary>
@@ -1234,16 +1291,23 @@ public sealed partial class MainWindow : Window
         UpdateCheckHint.Text = "";
         SettingsOverlay.Visibility = Visibility.Visible;
         SettingsOverlay.UpdateLayout();
+        SyncUpdateNoticeUi(); // hide dock banner; show inline
         // Scroll toward updates section
         try
         {
             UpdateVersionLine.StartBringIntoView();
             CheckUpdatesButton.StartBringIntoView();
+            if (UpdateInlineNotice.Visibility == Visibility.Visible)
+                UpdateInlineNotice.StartBringIntoView();
         }
         catch { /* */ }
     }
 
-    public void CloseSettingsOverlay() => SettingsOverlay.Visibility = Visibility.Collapsed;
+    public void CloseSettingsOverlay()
+    {
+        SettingsOverlay.Visibility = Visibility.Collapsed;
+        SyncUpdateNoticeUi(); // restore dock banner if still pending
+    }
 
     public bool SettingsUpdateControlsReady =>
         SettingsOverlay.Visibility == Visibility.Visible
@@ -1257,7 +1321,9 @@ public sealed partial class MainWindow : Window
     public void UpdatesDismissUi()
     {
         _s.Updates.Dismiss();
+        _pendingUpdateUi = null;
         UpdateBanner.Visibility = Visibility.Collapsed;
+        UpdateInlineNotice.Visibility = Visibility.Collapsed;
     }
 
     async void UpdateNow_Click(object sender, RoutedEventArgs e)
@@ -1495,6 +1561,7 @@ public sealed partial class MainWindow : Window
         RefreshDiagPanel();
         RefreshMemoryFactsBox();
         SettingsOverlay.Visibility = Visibility.Visible;
+        SyncUpdateNoticeUi();
         if (cfg.Provider != "ollama" && !string.IsNullOrEmpty(cfg.ApiKey))
             _ = RefreshModelsAsync();
     }
@@ -1601,8 +1668,7 @@ public sealed partial class MainWindow : Window
         _s.Secrets.Save(cfg);
     }
 
-    void SettingsCancel_Click(object sender, RoutedEventArgs e) =>
-        SettingsOverlay.Visibility = Visibility.Collapsed;
+    void SettingsCancel_Click(object sender, RoutedEventArgs e) => CloseSettingsOverlay();
 
     async void SettingsSave_Click(object sender, RoutedEventArgs e)
     {
@@ -1662,7 +1728,7 @@ public sealed partial class MainWindow : Window
         _s.ApplyWakeSettings(cfg);
         try { AutostartService.SetEnabled(AutostartBox.IsChecked == true); }
         catch (Exception ex) { _s.Log.Info("Автозапуск: " + ex.Message); }
-        SettingsOverlay.Visibility = Visibility.Collapsed;
+        CloseSettingsOverlay();
         await _s.Gemini.EnsureModelAsync();
         RefreshModelLine();
         _s.Log.Info($"Сохранено · {ModelLabel()} · wake={(cfg.WakeWordEnabled ? "on" : "off")} sens={cfg.WakeWordSensitivity:F2}");

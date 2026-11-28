@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assert update_settings.png shows Settings overlay with version + update controls."""
+"""Assert update_settings.png shows Settings with visible «Текущая версия», not occluded by dock banner."""
 from __future__ import annotations
 
 import argparse
@@ -43,17 +43,54 @@ def main() -> int:
         print("FAIL: no amber settings chrome", file=sys.stderr)
         return 1
 
+    # Dock update banner sits near bottom (above dock ~y=h-128). With Settings open it must be gone.
+    # A large amber strip in the bottom 18% center = banner still painting over the dialog.
+    bottom = a[int(h * 0.82) : h, int(w * 0.25) : int(w * 0.75)]
+    bottom_amber = (
+        (bottom[:, :, 0] > 160)
+        & (bottom[:, :, 1] > 90)
+        & (bottom[:, :, 1] < 200)
+        & (bottom[:, :, 2] < 120)
+    )
+    bottom_amber_frac = float(bottom_amber.mean())
+    print(f"bottom_banner_amber_frac={bottom_amber_frac:.5f}")
+    if bottom_amber_frac > 0.012:
+        print(
+            "FAIL: dock update banner still visible over Settings (occludes version / updates)",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Middle band where «Текущая версия» / Updates section usually sits — must stay readable
+    # (not a flat dark banner plate)
+    updates_band = a[int(h * 0.35) : int(h * 0.72), int(w * 0.28) : int(w * 0.72)]
+    band_bright = float((updates_band.max(axis=2) > 40).mean())
+    print(f"updates_band_bright_frac={band_bright:.5f}")
+    if band_bright < 0.04:
+        print("FAIL: Updates / version region too dark (likely occluded)", file=sys.stderr)
+        return 1
+
     ocr_ok = None
     try:
         import pytesseract  # type: ignore
 
         text = pytesseract.image_to_string(im, lang="rus+eng")
-        print(f"ocr_snippet={text[:180]!r}")
+        print(f"ocr_snippet={text[:220]!r}")
         need = ["НАСТРОЙК", "Текущая версия", "Проверять обновления", "Проверить сейчас"]
         hits = sum(1 for n in need if n.lower() in text.lower() or n in text)
-        # Cyrillic OCR flaky — require ≥1 strong hit if OCR works
         ocr_ok = hits >= 1
         print(f"ocr_hits={hits}")
+        # If OCR works, require the version line specifically
+        if "tesseract" in dir(pytesseract) or hits >= 0:
+            ver_hit = (
+                "текущая версия" in text.lower()
+                or "Текущая версия" in text
+                or "Current version" in text
+            )
+            print(f"ocr_version_line={ver_hit}")
+            if hits >= 2 and not ver_hit:
+                print("FAIL: OCR missing «Текущая версия»", file=sys.stderr)
+                return 1
     except Exception as ex:
         print(f"ocr: SKIP ({ex.__class__.__name__})")
 

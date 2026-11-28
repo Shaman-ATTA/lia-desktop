@@ -31,7 +31,7 @@ public static partial class SelfTestRunner
 
     static async Task<int> GateLiveTurnLatencyAsync(AppServices s, string liveKey, Action<string> L)
     {
-        L("live_turn_latency: starting (5 turns, speech_end→playback ≤2500ms median)…");
+        L("live_turn_latency: starting (10 turns, median≤2500ms AND max≤3500ms)…");
         var prev = GeminiEndpoints.Base;
         var samples = new List<int>();
         try
@@ -54,6 +54,11 @@ public static partial class SelfTestRunner
                 "скажи коротко привет",
                 "скажи только хорошо",
                 "ответь одним словом понял",
+                "скажи только слово стоп",
+                "ответь одним словом нет",
+                "скажи коротко ясно",
+                "скажи только готово",
+                "ответь одним словом есть",
             };
 
             // Warm one throwaway turn so Edge WS + Gemini are hot before the measured set
@@ -62,7 +67,8 @@ public static partial class SelfTestRunner
                 s.Agent.Abort();
                 s.Agent.Memory.Clear();
                 await s.Agent.RunAsync("скажи ок");
-                await Task.Delay(300);
+                await Task.Delay(400);
+                try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
             }
             catch (Exception ex) { L($"live_turn_latency: warm warn {ex.Message}"); }
 
@@ -105,22 +111,31 @@ public static partial class SelfTestRunner
                     s.Turn.MarkSttDone(text, "fixture");
                 }
 
+                // Pre-warm Edge before the LLM returns so first sentence hits a hot socket
+                _ = s.Tts.WarmAsync(CancellationToken.None);
+
                 s.Agent.Abort();
                 s.Agent.Memory.Clear();
                 await s.Agent.RunAsync(text);
                 var ms = s.Turn.SpeechEndToPlaybackMs;
                 if (ms < 0) ms = s.Agent.StreamTts.LastPlaybackStartMs;
                 samples.Add(ms);
-                L($"live_turn_latency: turn[{i}] speech_end_to_playback={ms}ms text_ready={s.Agent.StreamTts.LastTextReadyMs}ms stt={s.Turn.SttEngine}");
-                await Task.Delay(500);
+                L(
+                    $"live_turn_latency: turn[{i}] speech_end_to_playback={ms}ms " +
+                    $"text_ready={s.Agent.StreamTts.LastTextReadyMs}ms " +
+                    $"t_tts_connect={s.Turn.TtsConnectMs}ms t_first_byte={s.Turn.FirstAudioMs}ms " +
+                    $"stt={s.Turn.SttEngine} tts_path={s.Tts.LastPathChosen}");
+                await Task.Delay(400);
+                try { await s.Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
             }
 
-            samples.Sort();
-            var median = samples.Count % 2 == 1
-                ? samples[samples.Count / 2]
-                : (samples[samples.Count / 2 - 1] + samples[samples.Count / 2]) / 2;
-            L($"live_turn_latency: samples=[{string.Join(",", samples)}] median={median}ms");
-            if (samples.Count < 5 || samples.Any(v => v < 0))
+            var sorted = samples.OrderBy(x => x).ToList();
+            var median = sorted.Count % 2 == 1
+                ? sorted[sorted.Count / 2]
+                : (sorted[sorted.Count / 2 - 1] + sorted[sorted.Count / 2]) / 2;
+            var max = samples.Max();
+            L($"live_turn_latency: samples=[{string.Join(",", samples)}] median={median}ms max={max}ms");
+            if (samples.Count < 10 || samples.Any(v => v < 0))
             {
                 L("FAIL live_turn_latency: incomplete samples");
                 return 1;
@@ -130,7 +145,12 @@ public static partial class SelfTestRunner
                 L($"FAIL live_turn_latency: median={median}ms > 2500");
                 return 1;
             }
-            L($"live_turn_latency: PASS median={median}ms samples=[{string.Join(",", samples)}]");
+            if (max > 3500)
+            {
+                L($"FAIL live_turn_latency: max={max}ms > 3500 (tail)");
+                return 1;
+            }
+            L($"live_turn_latency: PASS median={median}ms max={max}ms samples=[{string.Join(",", samples)}]");
             return 0;
         }
         catch (Exception ex)

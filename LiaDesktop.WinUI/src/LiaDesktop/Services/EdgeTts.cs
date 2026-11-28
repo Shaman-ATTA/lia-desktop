@@ -41,8 +41,20 @@ public sealed class EdgeTts
     /// <summary>Last successful synthesis backend: edge-ws | sapi | none.</summary>
     public string LastPathChosen { get; private set; } = "none";
 
+    /// <summary>Speak start → WS connected (ms). -1 if unused.</summary>
+    public int LastConnectMs { get; private set; } = -1;
+
+    /// <summary>Speak start → first audio byte (ms). -1 if unused.</summary>
+    public int LastFirstByteMs { get; private set; } = -1;
+
     /// <summary>Selftest: artificial per-sentence delay after synth (ms) to prove pipeline overlap.</summary>
     public static int SelfTestSynthDelayMs { get; set; }
+
+    /// <summary>Hedge: start a second Edge request if first byte is late.</summary>
+    public const int HedgeFirstByteMs = 700;
+
+    /// <summary>No Edge first byte by this deadline → cancel Edge and use SAPI for the sentence.</summary>
+    public const int SapiFallbackFirstByteMs = 2200;
 
     readonly AppLog _log;
     static readonly HttpClient DateProbe = new() { Timeout = TimeSpan.FromSeconds(8) };
@@ -93,40 +105,35 @@ public sealed class EdgeTts
         text = Regex.Replace(text, @"\s+", " ").Trim();
         if (string.IsNullOrEmpty(text)) return null;
 
+        LastConnectMs = LastFirstByteMs = -1;
         Exception? last = null;
+
         if (!DisableWebSocket)
         {
-            for (var attempt = 0; attempt < 3; attempt++)
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                var outPath = Path.Combine(Path.GetTempPath(), $"lia-tts-{Guid.NewGuid():N}.mp3");
-                try
+                var edgePath = await SpeakEdgeHedgedAsync(text, ct, onFirstAudioByte);
+                if (edgePath != null)
                 {
-                    await ViaWebSocketAsync(text, outPath, ct, onFirstAudioByte);
                     if (SelfTestSynthDelayMs > 0)
                         await Task.Delay(SelfTestSynthDelayMs, ct);
-                    if (TtsAudioGate.TryValidate(outPath, out _, out _, out _))
-                    {
-                        LastPathChosen = "edge-ws";
-                        LastVoiceName = VoiceOverride ?? Voice;
-                        _log.Info($"tts_path_chosen=edge-ws voice={LastVoiceName} file={Path.GetFileName(outPath)}");
-                        return outPath;
-                    }
-                    try { if (File.Exists(outPath)) File.Delete(outPath); } catch { /* */ }
+                    LastPathChosen = "edge-ws";
+                    LastVoiceName = VoiceOverride ?? Voice;
+                    _log.Info(
+                        $"tts_path_chosen=edge-ws voice={LastVoiceName} " +
+                        $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms " +
+                        $"file={Path.GetFileName(edgePath)}");
+                    // Keep-alive: refill warm socket for the next sentence/turn
+                    _ = WarmAsync(CancellationToken.None);
+                    return edgePath;
                 }
-                catch (Exception ex)
-                {
-                    last = ex;
-                    _log.Info($"edge-tts ws try{attempt + 1}: {OneLine(ex.Message)}");
-                    AppLog.WriteCrash("edge-tts-ws", ex);
-                    try { if (File.Exists(outPath)) File.Delete(outPath); } catch { /* */ }
-
-                    if (IsForbidden(ex))
-                    {
-                        await TryAdjustClockSkewAsync(ct);
-                    }
-                    await Task.Delay(350 * (attempt + 1), ct);
-                }
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                _log.Info("edge-tts hedged: " + OneLine(ex.Message));
+                if (IsForbidden(ex))
+                    await TryAdjustClockSkewAsync(ct);
             }
         }
 
@@ -134,16 +141,21 @@ public sealed class EdgeTts
         {
             try
             {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 var wav = await ViaSapiAsync(text, ct);
                 if (wav != null)
                 {
                     if (SelfTestSynthDelayMs > 0)
                         await Task.Delay(SelfTestSynthDelayMs, ct);
+                    if (LastFirstByteMs < 0) LastFirstByteMs = (int)sw.ElapsedMilliseconds;
+                    if (LastConnectMs < 0) LastConnectMs = LastFirstByteMs;
                     onFirstAudioByte?.Invoke(new FileInfo(wav).Length);
                     if (TtsAudioGate.TryValidate(wav, out _, out _, out var sapiOk))
                     {
                         LastPathChosen = "sapi";
-                        _log.Info($"tts_path_chosen=sapi voice={LastVoiceName} ({sapiOk})");
+                        _log.Info(
+                            $"tts_path_chosen=sapi voice={LastVoiceName} ({sapiOk}) " +
+                            $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms");
                         return wav;
                     }
                 }
@@ -160,6 +172,118 @@ public sealed class EdgeTts
         _log.Error("TTS недоступен", OneLine(last?.Message ?? "no backend"));
         if (last != null) AppLog.WriteCrash("tts-final", last);
         return null;
+    }
+
+    /// <summary>
+    /// Edge WS with keep-alive warm socket, hedged second connect @ 700ms,
+    /// and SAPI handoff if no first byte by <see cref="SapiFallbackFirstByteMs"/>.
+    /// </summary>
+    async Task<string?> SpeakEdgeHedgedAsync(
+        string text, CancellationToken ct, Action<long>? onFirstAudioByte)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var overall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        var firstByteLock = new object();
+        var firstByte = false;
+        void NoteFirst(long n)
+        {
+            lock (firstByteLock)
+            {
+                if (firstByte) return;
+                firstByte = true;
+                LastFirstByteMs = (int)sw.ElapsedMilliseconds;
+            }
+            try { onFirstAudioByte?.Invoke(n); } catch { /* */ }
+        }
+        void NoteConnect()
+        {
+            if (LastConnectMs < 0)
+                LastConnectMs = (int)sw.ElapsedMilliseconds;
+        }
+
+        async Task<(string? Path, Exception? Err)> RunAttemptAsync(bool useWarm, CancellationToken token)
+        {
+            var outPath = Path.Combine(Path.GetTempPath(), $"lia-tts-{Guid.NewGuid():N}.mp3");
+            try
+            {
+                await ViaWebSocketAsync(text, outPath, token, NoteFirst, NoteConnect, useWarm);
+                if (TtsAudioGate.TryValidate(outPath, out _, out _, out _))
+                    return (outPath, null);
+                try { File.Delete(outPath); } catch { /* */ }
+                return (null, new InvalidOperationException("edge audio gate fail"));
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                try { if (File.Exists(outPath)) File.Delete(outPath); } catch { /* */ }
+                return (null, null);
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(outPath)) File.Delete(outPath); } catch { /* */ }
+                return (null, ex);
+            }
+        }
+
+        using var ctsA = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
+        var taskA = RunAttemptAsync(useWarm: true, ctsA.Token);
+
+        // Hedge window
+        try { await Task.WhenAny(taskA, Task.Delay(HedgeFirstByteMs, overall.Token)); }
+        catch (OperationCanceledException) { /* */ }
+
+        Task<(string? Path, Exception? Err)>? taskB = null;
+        CancellationTokenSource? ctsB = null;
+        if (!firstByte && !taskA.IsCompleted)
+        {
+            _log.Info($"edge-tts: hedge @ {HedgeFirstByteMs}ms (no first byte yet)");
+            ctsB = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
+            taskB = RunAttemptAsync(useWarm: false, ctsB.Token);
+        }
+
+        // Wait until a winner finishes, or first-byte SAPI deadline
+        string? winner = null;
+        Exception? lastErr = null;
+        while (winner == null && !overall.IsCancellationRequested)
+        {
+            var elapsed = (int)sw.ElapsedMilliseconds;
+            if (!firstByte && elapsed >= SapiFallbackFirstByteMs)
+            {
+                _log.Info($"edge-tts: no first byte in {SapiFallbackFirstByteMs}ms → SAPI fallback");
+                try { ctsA.Cancel(); } catch { /* */ }
+                try { ctsB?.Cancel(); } catch { /* */ }
+                return null;
+            }
+
+            var wait = new List<Task> { taskA };
+            if (taskB != null) wait.Add(taskB);
+            var remain = Math.Max(50, SapiFallbackFirstByteMs - elapsed + 500);
+            wait.Add(Task.Delay(remain, overall.Token));
+
+            await Task.WhenAny(wait);
+
+            if (taskA.IsCompleted)
+            {
+                var (p, e) = await taskA;
+                if (e != null) lastErr = e;
+                if (p != null) { winner = p; try { ctsB?.Cancel(); } catch { /* */ } break; }
+            }
+            if (taskB is { IsCompleted: true })
+            {
+                var (p, e) = await taskB;
+                if (e != null) lastErr = e;
+                if (p != null) { winner = p; try { ctsA.Cancel(); } catch { /* */ } break; }
+            }
+
+            // Both failed
+            if (taskA.IsCompleted && (taskB == null || taskB.IsCompleted) && winner == null)
+            {
+                if (lastErr != null) throw lastErr;
+                return null;
+            }
+        }
+
+        return winner;
     }
 
     /// <summary>WebSocket-only path for CI gate (no SAPI).</summary>
@@ -201,7 +325,12 @@ public sealed class EdgeTts
     }
 
     async Task ViaWebSocketAsync(
-        string text, string outPath, CancellationToken ct, Action<long>? onFirstAudioByte = null)
+        string text,
+        string outPath,
+        CancellationToken ct,
+        Action<long>? onFirstAudioByte = null,
+        Action? onConnected = null,
+        bool useWarm = true)
     {
         if (SelfTestOfflineAbruptClose)
         {
@@ -210,6 +339,7 @@ public sealed class EdgeTts
                 ?? throw new InvalidOperationException("selftest abrupt-close: no seed audio");
             var bytes = await File.ReadAllBytesAsync(seed, ct);
             await File.WriteAllBytesAsync(outPath, bytes, ct);
+            onConnected?.Invoke();
             onFirstAudioByte?.Invoke(bytes.Length);
             try
             {
@@ -231,22 +361,22 @@ public sealed class EdgeTts
         link.CancelAfter(TimeSpan.FromSeconds(45));
 
         ClientWebSocket ws;
-        var tookWarm = false;
         await _wsGate.WaitAsync(link.Token);
         try
         {
-            if (_warmWs is { State: WebSocketState.Open })
+            if (useWarm && _warmWs is { State: WebSocketState.Open })
             {
                 ws = _warmWs;
                 _warmWs = null;
-                tookWarm = true;
+                onConnected?.Invoke();
             }
             else
             {
-                DisposeWarm_NoLock();
+                if (useWarm) DisposeWarm_NoLock();
                 var conn = await ConnectWsAsync(link.Token);
                 ws = conn.Ws;
                 await SendSpeechConfigAsync(ws, link.Token);
+                onConnected?.Invoke();
             }
         }
         finally
@@ -333,7 +463,6 @@ public sealed class EdgeTts
         finally
         {
             try { ws.Dispose(); } catch { /* */ }
-            _ = tookWarm;
         }
     }
 

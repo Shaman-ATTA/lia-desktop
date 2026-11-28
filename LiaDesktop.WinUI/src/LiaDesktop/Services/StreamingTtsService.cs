@@ -21,6 +21,7 @@ public sealed class StreamingTtsService
     public long TurnOriginTimestamp { get; set; }
 
     public int LastTextReadyMs { get; private set; } = -1;
+    public int LastTtsConnectMs { get; private set; } = -1;
     public int LastFirstAudioByteMs { get; private set; } = -1;
     public int LastPlaybackStartMs { get; private set; } = -1;
     public int LastFullSynthMs { get; private set; } = -1;
@@ -54,7 +55,7 @@ public sealed class StreamingTtsService
         _pipeCts = pipeCts;
         var ct = pipeCts.Token;
         lock (_gate) _playedOrder.Clear();
-        LastTextReadyMs = LastFirstAudioByteMs = LastPlaybackStartMs = LastFullSynthMs = -1;
+        LastTextReadyMs = LastTtsConnectMs = LastFirstAudioByteMs = LastPlaybackStartMs = LastFullSynthMs = -1;
 
         var origin = TurnOriginTimestamp > 0 ? TurnOriginTimestamp : Stopwatch.GetTimestamp();
         int ElapsedMs() => (int)Stopwatch.GetElapsedTime(origin).TotalMilliseconds;
@@ -174,6 +175,26 @@ public sealed class StreamingTtsService
             if (firstByteAt == null) firstByteAt = elapsedMs();
         }
         var path = await _tts.SpeakToFileAsync(text, ct, OnFirst);
+        if (idx == 0)
+        {
+            var textReady = Math.Max(0, LastTextReadyMs);
+            var connectFromSpeech = textReady + Math.Max(0, _tts.LastConnectMs);
+            var firstFromSpeech = _tts.LastFirstByteMs >= 0
+                ? textReady + _tts.LastFirstByteMs
+                : (firstByteAt ?? elapsedMs());
+            LastTtsConnectMs = connectFromSpeech;
+            firstByteAt = firstFromSpeech;
+            try
+            {
+                App.Services.Turn.MarkTtsTimingsFromSpeechEnd(
+                    _tts.LastConnectMs >= 0 ? connectFromSpeech : -1,
+                    firstFromSpeech);
+            }
+            catch { /* */ }
+            _log.Info(
+                $"t_tts_connect={connectFromSpeech}ms t_first_byte={firstFromSpeech}ms " +
+                $"path={_tts.LastPathChosen} edge_rel_connect={_tts.LastConnectMs} edge_rel_byte={_tts.LastFirstByteMs}");
+        }
         return (idx, text, path, firstByteAt ?? elapsedMs());
     }
 

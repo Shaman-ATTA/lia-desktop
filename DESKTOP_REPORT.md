@@ -1,6 +1,16 @@
 # Lia Desktop — ship report
 
-## v0.7.7 — field report: latency · pacing · GigaAM · диагностика — **Latest**
+## v0.7.8 — TTS tail latency · Settings update notice — **Latest**
+
+(CI run id + per-turn table filled after hard-green ship.)
+
+### Fixes
+
+- Edge TTS keep-alive + 700 ms hedge + SAPI ru fallback @ ~2.2 s no first byte; `t_tts_connect` / `t_first_byte` logged
+- `live_turn_latency`: 10 turns, median ≤2500 ms **and** max ≤3500 ms
+- Update banner hidden while Settings open (inline notice); `update_settings` asserts «Текущая версия» not occluded
+
+## v0.7.7 — field report: latency · pacing · GigaAM · диагностика
 
 https://github.com/Shaman-ATTA/lia-desktop/releases/tag/v0.7.7  
 CI: https://github.com/Shaman-ATTA/lia-desktop/actions/runs/46176400708 (`c91a025`)

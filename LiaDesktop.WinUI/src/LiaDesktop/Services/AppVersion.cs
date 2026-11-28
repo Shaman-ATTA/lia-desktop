@@ -20,7 +20,7 @@ public static class AppVersion
                 return new Version(pv.Major, pv.Minor, pv.Build >= 0 ? pv.Build : 0);
         }
         catch { /* */ }
-        return new Version(0, 7, 7);
+        return new Version(0, 7, 8);
     });
 
     public static Version Current => _current.Value;

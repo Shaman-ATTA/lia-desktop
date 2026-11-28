@@ -18,6 +18,7 @@ public sealed class TurnPerf
     public long? SttDoneTs { get; private set; }
     public long? FirstTokenTs { get; private set; }
     public long? TextReadyTs { get; private set; }
+    public long? TtsConnectTs { get; private set; }
     public long? FirstAudioTs { get; private set; }
     public long? PlaybackTs { get; private set; }
     public string? LastTranscript { get; private set; }
@@ -28,6 +29,7 @@ public sealed class TurnPerf
     public int SttDoneMs => Ms(SttDoneTs);
     public int FirstTokenMs => Ms(FirstTokenTs);
     public int TextReadyMs => Ms(TextReadyTs);
+    public int TtsConnectMs => Ms(TtsConnectTs);
     public int FirstAudioMs => Ms(FirstAudioTs);
     public int PlaybackMs => Ms(PlaybackTs);
 
@@ -48,7 +50,7 @@ public sealed class TurnPerf
     {
         lock (_gate)
         {
-            WakeTs = SpeechEndTs = SttDoneTs = FirstTokenTs = TextReadyTs = FirstAudioTs = PlaybackTs = null;
+            WakeTs = SpeechEndTs = SttDoneTs = FirstTokenTs = TextReadyTs = TtsConnectTs = FirstAudioTs = PlaybackTs = null;
             LastTranscript = null;
             SttEngine = "";
             _origin = Stopwatch.GetTimestamp();
@@ -119,6 +121,41 @@ public sealed class TurnPerf
         LogMark("t_text_ready", ts);
     }
 
+    public void MarkTtsConnect()
+    {
+        long ts;
+        lock (_gate)
+        {
+            if (TtsConnectTs != null) return;
+            TtsConnectTs = Stopwatch.GetTimestamp();
+            ts = TtsConnectTs.Value;
+        }
+        LogMark("t_tts_connect", ts);
+    }
+
+    /// <summary>
+    /// Stamp TTS connect + first-byte using offsets from speech-end (ms), so order stays
+    /// correct even when marks are applied after SpeakToFile returns.
+    /// </summary>
+    public void MarkTtsTimingsFromSpeechEnd(int connectMs, int firstByteMs)
+    {
+        lock (_gate)
+        {
+            var origin = SpeechEndTs ?? WakeTs ?? _origin;
+            if (origin <= 0) origin = Stopwatch.GetTimestamp();
+            if (TtsConnectTs == null && connectMs >= 0)
+                TtsConnectTs = origin + (long)(connectMs * (Stopwatch.Frequency / 1000.0));
+            if (FirstAudioTs == null && firstByteMs >= 0)
+                FirstAudioTs = origin + (long)(firstByteMs * (Stopwatch.Frequency / 1000.0));
+        }
+        if (connectMs >= 0) LogMark("t_tts_connect", TtsConnectTs);
+        if (firstByteMs >= 0)
+        {
+            LogMark("t_first_byte", FirstAudioTs);
+            LogMark("t_first_audio_byte", FirstAudioTs);
+        }
+    }
+
     public void MarkFirstAudio()
     {
         long ts;
@@ -128,6 +165,7 @@ public sealed class TurnPerf
             FirstAudioTs = Stopwatch.GetTimestamp();
             ts = FirstAudioTs.Value;
         }
+        LogMark("t_first_byte", ts);
         LogMark("t_first_audio_byte", ts);
     }
 
@@ -167,6 +205,8 @@ public sealed class TurnPerf
         sb.Append($" stt={SttDoneMs}");
         sb.Append($" first_token={FirstTokenMs}");
         sb.Append($" text_ready={TextReadyMs}");
+        sb.Append($" t_tts_connect={TtsConnectMs}");
+        sb.Append($" t_first_byte={FirstAudioMs}");
         sb.Append($" first_audio={FirstAudioMs}");
         sb.Append($" playback={PlaybackMs}");
         sb.Append($" speech_end_to_playback={SpeechEndToPlaybackMs}ms");
