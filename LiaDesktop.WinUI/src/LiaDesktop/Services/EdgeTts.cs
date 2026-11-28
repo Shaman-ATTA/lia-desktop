@@ -53,7 +53,13 @@ public sealed class EdgeTts
     /// <summary>Hedge: start a second Edge request if first byte is late.</summary>
     public const int HedgeFirstByteMs = 700;
 
-    /// <summary>Hard cap for sequential Edge hedge (SAPI runs after). Keep tight so speech_end→first_audio stays ≤3500 with Gemini.</summary>
+    /// <summary>
+    /// If Edge has not produced a first audio byte by this deadline, PLAY the parallel
+    /// SAPI backup (neural Edge remains the default whenever it beats this mark).
+    /// </summary>
+    public const int SapiPlayIfNoEdgeFirstByteMs = 1000;
+
+    /// <summary>Hard cap for Edge attempts. Keep tight so speech_end→first_audio stays ≤3500 with Gemini.</summary>
     public const int HedgeHardTimeoutMs = 2000;
     /// <summary>ConnectAsync / warm handoff budget before the attempt is abandoned.</summary>
     public const int EdgeConnectTimeoutMs = 2000;
@@ -110,30 +116,41 @@ public sealed class EdgeTts
         LastConnectMs = LastFirstByteMs = -1;
         LastPathChosen = "none";
         Exception? last = null;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
 
+        // Parallel SAPI backup file — synthesized early, but only PLAYED if Edge misses
+        // first audio by SapiPlayIfNoEdgeFirstByteMs. Neural Edge remains the normal voice.
+        CancellationTokenSource? sapiCts = null;
+        Task<(string? Path, int ReadyMs)>? sapiBackupTask = null;
+        if (!DisableSapi)
+        {
+            sapiCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var token = sapiCts.Token;
+            sapiBackupTask = Task.Run(async () =>
+            {
+                var readySw = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    var wav = await ViaSapiAsync(text, token);
+                    if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out _))
+                        return (wav, (int)readySw.ElapsedMilliseconds);
+                    try { if (wav != null) File.Delete(wav); } catch { /* */ }
+                }
+                catch (OperationCanceledException) { /* Edge won */ }
+                catch (Exception ex)
+                {
+                    _log.Info("tts sapi-backup synth: " + OneLine(ex.Message));
+                }
+                return ((string?)null, (int)readySw.ElapsedMilliseconds);
+            }, CancellationToken.None);
+        }
+
+        string? edgePath = null;
         if (!DisableWebSocket)
         {
             try
             {
-                var edgePath = await SpeakEdgeHedgedAsync(text, ct, onFirstAudioByte);
-                if (edgePath != null)
-                {
-                    if (SelfTestSynthDelayMs > 0)
-                        await Task.Delay(SelfTestSynthDelayMs, ct);
-                    // Hedge may have already tagged sapi when the offline race won
-                    if (LastPathChosen != "sapi")
-                    {
-                        LastPathChosen = "edge-ws";
-                        LastVoiceName = VoiceOverride ?? Voice;
-                    }
-                    _log.Info(
-                        $"tts_path_chosen={LastPathChosen} voice={LastVoiceName} " +
-                        $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms " +
-                        $"file={Path.GetFileName(edgePath)}");
-                    // Warm is awaited by the caller / next Speak — do not fire-and-forget
-                    // (racing Warm + Speak on _wsGate caused CI Edge stalls).
-                    return edgePath;
-                }
+                edgePath = await SpeakEdgeHedgedAsync(text, ct, onFirstAudioByte);
             }
             catch (Exception ex)
             {
@@ -144,39 +161,65 @@ public sealed class EdgeTts
             }
         }
 
-        if (!DisableSapi)
+        // 1) Edge first byte by deadline → PLAY neural (discard SAPI backup file).
+        if (edgePath != null
+            && LastFirstByteMs >= 0
+            && LastFirstByteMs <= SapiPlayIfNoEdgeFirstByteMs)
+        {
+            try { sapiCts?.Cancel(); } catch { /* */ }
+            if (SelfTestSynthDelayMs > 0)
+                await Task.Delay(SelfTestSynthDelayMs, ct);
+            LastPathChosen = "edge-ws";
+            LastVoiceName = VoiceOverride ?? Voice;
+            _log.Info(
+                $"tts_path_chosen=edge-ws voice={LastVoiceName} " +
+                $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms " +
+                $"file={Path.GetFileName(edgePath)} (sapi backup discarded)");
+            return edgePath;
+        }
+
+        // 2) Edge missed first-byte deadline → PLAY parallel SAPI backup (robotic only then).
+        if (sapiBackupTask != null)
         {
             try
             {
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                var wav = await ViaSapiAsync(text, ct);
-                if (wav != null)
+                var (sapiPath, sapiReadyMs) = await sapiBackupTask;
+                if (sapiPath != null)
                 {
                     if (SelfTestSynthDelayMs > 0)
                         await Task.Delay(SelfTestSynthDelayMs, ct);
-                    if (LastFirstByteMs < 0) LastFirstByteMs = (int)sw.ElapsedMilliseconds;
+                    // First-byte mark = when backup was ready (parallel), not when Edge gave up.
+                    LastFirstByteMs = sapiReadyMs;
                     if (LastConnectMs < 0) LastConnectMs = LastFirstByteMs;
-                    onFirstAudioByte?.Invoke(new FileInfo(wav).Length);
-                    if (TtsAudioGate.TryValidate(wav, out _, out _, out var sapiOk))
-                    {
-                        LastPathChosen = "sapi";
-                        _log.Info(
-                            $"tts_path_chosen=sapi voice={LastVoiceName} ({sapiOk}) " +
-                            $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms");
-                        return wav;
-                    }
+                    onFirstAudioByte?.Invoke(new FileInfo(sapiPath).Length);
+                    LastPathChosen = "sapi";
+                    _log.Info(
+                        $"tts_path_chosen=sapi voice={LastVoiceName} " +
+                        $"(Edge no first byte by {SapiPlayIfNoEdgeFirstByteMs}ms; backup ready @{sapiReadyMs}ms) " +
+                        $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms " +
+                        $"elapsed={sw.ElapsedMilliseconds}ms");
+                    return sapiPath;
                 }
             }
             catch (Exception ex)
             {
                 last = ex;
-                _log.Info($"TTS SAPI: {OneLine(ex.Message)}");
-                AppLog.WriteCrash("tts-sapi", ex);
+                _log.Info($"TTS SAPI backup: {OneLine(ex.Message)}");
+                AppLog.WriteCrash("tts-sapi-backup", ex);
             }
         }
 
-        // No cool-down Edge retry here — a second 2.5s attempt pushed live_turn past 3500ms.
-        // SAPI (above) is the offline fallback; next turn's WarmAsync refills Edge.
+        // 3) Late Edge file still beats silence (neural), if hedge returned audio after deadline.
+        if (edgePath != null)
+        {
+            try { sapiCts?.Cancel(); } catch { /* */ }
+            LastPathChosen = "edge-ws";
+            LastVoiceName = VoiceOverride ?? Voice;
+            _log.Info(
+                $"tts_path_chosen=edge-ws voice={LastVoiceName} (late Edge, no SAPI backup) " +
+                $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms");
+            return edgePath;
+        }
 
         LastPathChosen = "none";
         _log.Error("TTS недоступен", OneLine(last?.Message ?? "no backend"));
@@ -185,9 +228,9 @@ public sealed class EdgeTts
     }
 
     /// <summary>
-    /// Sequential Edge hedge: attempt A (warm); if no first byte by 700ms cancel A and
-    /// start attempt B (cold). One WS at a time — parallel hedges rate-limited Edge on CI.
-    /// SAPI is NOT raced here (cancelling mid-System.Speech wedges the STA forever).
+    /// Sequential Edge hedge: attempt A (warm); if no connect by 700ms cancel A and start B.
+    /// If connected, wait for first byte until <see cref="SapiPlayIfNoEdgeFirstByteMs"/> then
+    /// yield null so SpeakToFile can PLAY the parallel SAPI backup (Edge stays default when on time).
     /// </summary>
     async Task<string?> SpeakEdgeHedgedAsync(
         string text, CancellationToken ct, Action<long>? onFirstAudioByte)
@@ -252,14 +295,31 @@ public sealed class EdgeTts
         }
         else if (LastConnectMs >= 0)
         {
-            // Connected but first byte late — keep A (cancelling a live socket caused CI misses).
+            // Connected, waiting for first byte — do not start B; wait until SAPI play deadline.
+            var remain = Math.Max(0, SapiPlayIfNoEdgeFirstByteMs - (int)sw.ElapsedMilliseconds);
             _log.Info(
-                $"edge-tts: connected @{LastConnectMs}ms, waiting for first byte " +
-                $"(no cancel/hedge B until {HedgeHardTimeoutMs}ms)");
-            var (pKeep, eKeep) = await taskA;
-            if (pKeep != null) return pKeep;
-            if (eKeep != null) throw eKeep;
-            return null;
+                $"edge-tts: connected @{LastConnectMs}ms — wait ≤{remain}ms more for first byte " +
+                $"(then yield to SAPI backup play if still silent)");
+            if (remain > 0)
+            {
+                try { await Task.WhenAny(taskA, Task.Delay(remain, overall.Token)); }
+                catch (OperationCanceledException) { /* */ }
+            }
+            if (firstByte || taskA.IsCompleted)
+            {
+                var (pKeep, eKeep) = await taskA;
+                if (pKeep != null) return pKeep;
+                if (eKeep != null && firstByte) throw eKeep;
+            }
+            if (!firstByte)
+            {
+                _log.Info(
+                    $"edge-tts: no first byte by {SapiPlayIfNoEdgeFirstByteMs}ms — " +
+                    "cancel Edge, SpeakToFile will PLAY SAPI backup");
+                try { ctsA.Cancel(); } catch { /* */ }
+                try { await taskA; } catch { /* */ }
+                return null;
+            }
         }
         else
         {
@@ -268,20 +328,40 @@ public sealed class EdgeTts
             try { await taskA; } catch { /* */ }
         }
 
-        if (overall.IsCancellationRequested || firstByte)
+        if (firstByte && taskA.IsCompleted)
         {
-            if (taskA.IsCompleted)
-            {
-                var (pDone, _) = await taskA;
-                if (pDone != null) return pDone;
-            }
-            return null;
+            var (pDone, _) = await taskA;
+            if (pDone != null) return pDone;
         }
 
+        // No connect by hedge window — try cold B, but still yield at SAPI play deadline.
+        if (overall.IsCancellationRequested)
+            return null;
+
         using var ctsB = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
-        var (pB, eB) = await RunEdgeAsync(useWarm: false, ctsB.Token);
-        if (pB != null) return pB;
-        if (eB != null) throw eB;
+        var taskB = RunEdgeAsync(useWarm: false, ctsB.Token);
+        var remainB = Math.Max(50, SapiPlayIfNoEdgeFirstByteMs - (int)sw.ElapsedMilliseconds);
+        try { await Task.WhenAny(taskB, Task.Delay(remainB, overall.Token)); }
+        catch (OperationCanceledException) { /* */ }
+
+        if (firstByte || taskB.IsCompleted)
+        {
+            var (pB, eB) = await taskB;
+            if (pB != null) return pB;
+            if (eB != null && firstByte) throw eB;
+        }
+        if (!firstByte)
+        {
+            _log.Info(
+                $"edge-tts: hedge B no first byte by {SapiPlayIfNoEdgeFirstByteMs}ms — " +
+                "yield to SAPI backup play");
+            try { ctsB.Cancel(); } catch { /* */ }
+            try { await taskB; } catch { /* */ }
+            return null;
+        }
+        var (pFinal, eFinal) = await taskB;
+        if (pFinal != null) return pFinal;
+        if (eFinal != null) throw eFinal;
         return null;
     }
 

@@ -2,7 +2,7 @@
 
 ## v0.7.8 — TTS tail latency · Settings update notice
 
-- **TTS:** keep-alive Edge WS; sequential hedge @700 ms (cancel A → start B, one socket); SAPI only after Edge fails (no mid-Speak cancel — rotates wedged STA). Per turn logs `t_text_ready` / `t_tts_connect` / `t_first_byte` / `t_playback_start` / `engine`.
+- **TTS:** neural Edge is the normal played voice. Sequential Edge hedge @700 ms; SAPI (WinRT-first) synthesizes in parallel as backup and is only **played** if Edge has no first byte by ~1 s. Lip sync runs on Edge and SAPI turns. live_turn requires ≥8/10 `engine=edge-ws`.
 - **Empty reply:** automatic model retry, then spoken fallback «Не получилось ответить, повтори, пожалуйста.»; counts logged as `empty_reply` / `model_retry` / `fallback`. Included in live_turn e2e (speech_end→first audio); gate does not re-roll turns.
 - **frame_pacing:** hard hitch≤100 ms; remesure logs both attempts and never softens — Speaking first hitch fails unless a parallel control timer logs CI preemption.
 - **Gate:** `live_turn_latency` — **10** turns; median ≤2500 ms **and** every turn ≤3500 ms.

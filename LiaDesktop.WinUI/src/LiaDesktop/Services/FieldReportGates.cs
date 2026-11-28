@@ -78,18 +78,18 @@ public static partial class SelfTestRunner
             }
             catch (Exception ex) { L($"live_turn_latency: warm warn {ex.Message}"); }
 
-            void LogTurn(int i, int firstAudioMs, int playbackMs)
+            var engines = new List<string>();
+            var lipTicks = new List<int>();
+
+            void LogTurn(int i, int firstAudioMs, int playbackMs, string engine, int lips)
             {
-                var engine = firstAudioMs >= 0 && s.Tts.LastPathChosen is "edge-ws" or "sapi"
-                    ? s.Tts.LastPathChosen
-                    : (firstAudioMs < 0 ? "none" : s.Tts.LastPathChosen);
                 var tText = s.Turn.TextReadyMs >= 0 ? s.Turn.TextReadyMs : s.Agent.StreamTts.LastTextReadyMs;
                 var tConn = s.Turn.TtsConnectMs;
                 var tByte = s.Turn.FirstAudioMs >= 0 ? s.Turn.FirstAudioMs : s.Agent.StreamTts.LastFirstAudioByteMs;
                 L(
                     $"live_turn_latency: turn[{i}] " +
                     $"t_text_ready={tText}ms t_tts_connect={tConn}ms t_first_byte={tByte}ms " +
-                    $"t_playback_start={playbackMs}ms engine={engine} " +
+                    $"t_playback_start={playbackMs}ms engine={engine} lip_sync_ticks={lips} " +
                     $"speech_end_to_first_audio={firstAudioMs}ms " +
                     $"empty_reply={s.Agent.LastEmptyReplyCount} model_retry={s.Agent.LastModelRetryCount} " +
                     $"fallback={(s.Agent.LastUsedEmptyReplyFallback ? 1 : 0)}");
@@ -124,8 +124,14 @@ public static partial class SelfTestRunner
                 var playback = s.Turn.SpeechEndToPlaybackMs;
                 if (playback < 0) playback = s.Agent.StreamTts.LastPlaybackStartMs;
 
+                var engine = firstAudio >= 0 && s.Tts.LastPathChosen is "edge-ws" or "sapi"
+                    ? s.Tts.LastPathChosen
+                    : "none";
+                var lips = s.Agent.StreamTts.LastLipSyncTicks;
+                engines.Add(engine);
+                lipTicks.Add(lips);
                 samples.Add(firstAudio);
-                LogTurn(i, firstAudio, playback);
+                LogTurn(i, firstAudio, playback, engine, lips);
                 await Task.Delay(firstAudio < 0 || firstAudio > 2500 ? 3000 : 1800);
                 try
                 {
@@ -134,6 +140,13 @@ public static partial class SelfTestRunner
                 }
                 catch { /* */ }
             }
+
+            var edgeN = engines.Count(e => e == "edge-ws");
+            var sapiN = engines.Count(e => e == "sapi");
+            var noneN = engines.Count(e => e == "none");
+            L(
+                $"live_turn_latency: engines=[{string.Join(",", engines)}] " +
+                $"edge_ws={edgeN} sapi={sapiN} none={noneN}");
 
             var sorted = samples.OrderBy(x => x).ToList();
             var median = sorted.Count % 2 == 1
@@ -146,6 +159,19 @@ public static partial class SelfTestRunner
                 L("FAIL live_turn_latency: incomplete samples (no first audio on one or more turns)");
                 return 1;
             }
+            if (edgeN < 8)
+            {
+                L($"FAIL live_turn_latency: edge_ws={edgeN} < 8 (neural Edge must remain the normal voice; SAPI is backup-only)");
+                return 1;
+            }
+            for (var i = 0; i < engines.Count; i++)
+            {
+                if (engines[i] == "sapi" && lipTicks[i] <= 0)
+                {
+                    L($"FAIL live_turn_latency: turn[{i}] engine=sapi but lip_sync_ticks=0");
+                    return 1;
+                }
+            }
             if (median > 2500)
             {
                 L($"FAIL live_turn_latency: median={median}ms > 2500");
@@ -156,7 +182,9 @@ public static partial class SelfTestRunner
                 L($"FAIL live_turn_latency: max={max}ms > 3500 (every turn must be ≤3500)");
                 return 1;
             }
-            L($"live_turn_latency: PASS median={median}ms max={max}ms samples=[{string.Join(",", samples)}]");
+            L(
+                $"live_turn_latency: PASS median={median}ms max={max}ms " +
+                $"edge_ws={edgeN} sapi={sapiN} samples=[{string.Join(",", samples)}]");
             return 0;
         }
         catch (Exception ex)

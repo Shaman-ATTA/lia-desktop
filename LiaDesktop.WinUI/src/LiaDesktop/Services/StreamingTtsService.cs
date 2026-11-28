@@ -25,6 +25,8 @@ public sealed class StreamingTtsService
     public int LastFirstAudioByteMs { get; private set; } = -1;
     public int LastPlaybackStartMs { get; private set; } = -1;
     public int LastFullSynthMs { get; private set; } = -1;
+    /// <summary>Mouth morph ticks driven during the last SpeakAsync (lip sync active if &gt; 0).</summary>
+    public int LastLipSyncTicks { get; private set; }
     public IReadOnlyList<int> LastPlayedOrder
     {
         get { lock (_gate) return _playedOrder.ToList(); }
@@ -56,6 +58,7 @@ public sealed class StreamingTtsService
         var ct = pipeCts.Token;
         lock (_gate) _playedOrder.Clear();
         LastTextReadyMs = LastTtsConnectMs = LastFirstAudioByteMs = LastPlaybackStartMs = LastFullSynthMs = -1;
+        LastLipSyncTicks = 0;
         try { _tts.LastPathChosen = "none"; } catch { /* */ }
 
         var origin = TurnOriginTimestamp > 0 ? TurnOriginTimestamp : Stopwatch.GetTimestamp();
@@ -240,6 +243,7 @@ public sealed class StreamingTtsService
                 var shape = Visemes.FromChar(vowels[i % vowels.Length]);
                 var (j, f, w) = Visemes.Morph(shape, 0.85f);
                 Mouth?.Invoke(j, f, w);
+                LastLipSyncTicks++;
                 await Task.Delay(120, ct);
             }
             Mouth?.Invoke(0, 0, 0);

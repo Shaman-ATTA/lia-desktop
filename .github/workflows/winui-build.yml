@@ -501,6 +501,9 @@ jobs:
               if ($txt -notmatch 'engine=') { throw "selftest missing engine= (edge-ws|sapi) per-turn" }
               if ($txt -notmatch 'empty_reply=') { throw "selftest missing empty_reply= per-turn" }
               if ($txt -notmatch 'model_retry=') { throw "selftest missing model_retry= per-turn" }
+              if ($txt -notmatch 'edge_ws=') { throw "selftest missing edge_ws= engine count" }
+              if ($txt -notmatch 'engines=\[') { throw "selftest missing engines=\[...\] summary" }
+              if ($txt -notmatch 'lip_sync_ticks=') { throw "selftest missing lip_sync_ticks= per-turn" }
               if ($txt -match 'cool-down retry') { throw "live_turn must not re-roll turns in the gate" }
               if ($txt -notmatch 'control_timer') { throw "selftest missing frame_pacing control_timer (preemption probe)" }
             } else {
