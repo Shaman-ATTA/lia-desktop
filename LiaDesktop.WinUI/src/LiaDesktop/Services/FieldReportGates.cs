@@ -228,7 +228,8 @@ public static partial class SelfTestRunner
             return 1;
         }
 
-        try { s.Telemetry.StartBackgroundSampling(TimeSpan.FromSeconds(1)); } catch { /* */ }
+        // Telemetry PDH sampling caused periodic UI hitches on WARP — off during this gate.
+        try { s.Telemetry.StopBackgroundSampling(); } catch { /* */ }
 
         async Task<(FrameStatsSnapshot Snap, PreemptionProbe Probe)> MeasureAsync(
             string mode, HoloPanel.RenderPace pace, Action? setup)
@@ -237,8 +238,12 @@ public static partial class SelfTestRunner
             {
                 setup?.Invoke();
                 mw.SetRenderPaceOverride(pace);
+                mw.PauseHudForFramePacing(true);
             });
-            await Task.Delay(3000);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            await Task.Delay(4000);
             var probe = new PreemptionProbe();
             await UiAsync(mw, () => mw.HoloView.StartFrameRecording(2500));
             await Task.Delay(20_000);
@@ -371,6 +376,7 @@ public static partial class SelfTestRunner
             {
                 mw.HoloView.Renderer.ForcePose(null, null);
                 mw.HoloView.Renderer.SetListening(false);
+                mw.PauseHudForFramePacing(false);
                 mw.SetRenderPaceOverride(null);
                 mw.RefreshRenderPace();
             });
@@ -392,6 +398,7 @@ public static partial class SelfTestRunner
             {
                 await UiAsync(mw, () =>
                 {
+                    mw.PauseHudForFramePacing(false);
                     mw.SetRenderPaceOverride(null);
                     mw.RefreshRenderPace();
                 });

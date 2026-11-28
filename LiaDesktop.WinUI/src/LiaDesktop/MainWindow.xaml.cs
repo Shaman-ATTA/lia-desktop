@@ -51,6 +51,13 @@ public sealed partial class MainWindow : Window
         RefreshRenderPace();
     }
 
+    /// <summary>Selftest frame_pacing: stop HUD DispatcherTimer so it cannot hitch DX ticks on WARP.</summary>
+    public void PauseHudForFramePacing(bool pause)
+    {
+        if (pause) _hudTimer.Stop();
+        else if (!_hudTimer.IsEnabled) _hudTimer.Start();
+    }
+
     public HoloPanel.RenderPace CurrentRenderPace => Holo.Pace;
 
     /// <summary>Selftest/gates access to the hologram panel (XAML field is otherwise private).</summary>

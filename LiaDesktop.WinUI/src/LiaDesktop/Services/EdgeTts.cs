@@ -53,8 +53,8 @@ public sealed class EdgeTts
     /// <summary>Hedge: start a second Edge request if first byte is late.</summary>
     public const int HedgeFirstByteMs = 700;
 
-    /// <summary>Hard cap for sequential Edge hedge (SAPI runs after, uncancellable mid-Speak).</summary>
-    public const int HedgeHardTimeoutMs = 2800;
+    /// <summary>Hard cap for sequential Edge hedge (SAPI runs after). Keep tight so speech_end→first_audio stays ≤3500 with Gemini.</summary>
+    public const int HedgeHardTimeoutMs = 2000;
     /// <summary>ConnectAsync / warm handoff budget before the attempt is abandoned.</summary>
     public const int EdgeConnectTimeoutMs = 2000;
 
@@ -177,42 +177,8 @@ public sealed class EdgeTts
             }
         }
 
-        // One cold Edge retry after a short cool-down (CI rate-limit recovery)
-        if (!DisableWebSocket)
-        {
-            try
-            {
-                await Task.Delay(500, ct);
-                Stop();
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                var outPath = Path.Combine(Path.GetTempPath(), $"lia-tts-retry-{Guid.NewGuid():N}.mp3");
-                using var retryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                retryCts.CancelAfter(2500);
-                await ViaWebSocketAsync(
-                    text, outPath, retryCts.Token,
-                    n =>
-                    {
-                        if (LastFirstByteMs < 0) LastFirstByteMs = (int)sw.ElapsedMilliseconds;
-                        onFirstAudioByte?.Invoke(n);
-                    },
-                    () => { if (LastConnectMs < 0) LastConnectMs = (int)sw.ElapsedMilliseconds; },
-                    useWarm: false);
-                if (TtsAudioGate.TryValidate(outPath, out _, out _, out _))
-                {
-                    LastPathChosen = "edge-ws";
-                    LastVoiceName = VoiceOverride ?? Voice;
-                    _log.Info(
-                        $"tts_path_chosen=edge-ws (cool-down retry) voice={LastVoiceName} " +
-                        $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms");
-                    return outPath;
-                }
-            }
-            catch (Exception ex)
-            {
-                last = ex;
-                _log.Info("edge-tts cool-down retry: " + OneLine(ex.Message));
-            }
-        }
+        // No cool-down Edge retry here — a second 2.5s attempt pushed live_turn past 3500ms.
+        // SAPI (above) is the offline fallback; next turn's WarmAsync refills Edge.
 
         LastPathChosen = "none";
         _log.Error("TTS недоступен", OneLine(last?.Message ?? "no backend"));

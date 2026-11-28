@@ -28,7 +28,7 @@ public sealed class HoloPanel : SwapChainPanel
     DispatcherTimer? _timer;
     bool _inited;
     int _tickErrors;
-    DateTime _last = DateTime.UtcNow;
+    long _lastTickTs = System.Diagnostics.Stopwatch.GetTimestamp();
     int _lastW, _lastH;
     double _lastScaleX = -1, _lastScaleY = -1;
     double? _forceScale;
@@ -237,10 +237,11 @@ public sealed class HoloPanel : SwapChainPanel
                     // or AppWindow.Changed fired before XAML layout finished (100% DPI TVs).
                     SyncSwapChainToPanel();
 
-                    var now = DateTime.UtcNow;
-                    var dt = (float)(now - _last).TotalSeconds;
-                    _last = now;
-                    var frameMs = dt * 1000.0;
+                    // Stopwatch — DateTime.UtcNow ~15.6ms resolution invented false >100ms hitches on CI.
+                    var nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
+                    var frameMs = (nowTs - _lastTickTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    _lastTickTs = nowTs;
+                    var dt = (float)(frameMs / 1000.0);
                     LastFrameMs = frameMs;
                     if (_recordFrames)
                     {
