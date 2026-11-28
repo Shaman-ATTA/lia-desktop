@@ -66,6 +66,8 @@ public sealed class EdgeTts
 
     readonly AppLog _log;
     static readonly HttpClient DateProbe = new() { Timeout = TimeSpan.FromSeconds(8) };
+    /// <summary>One WinRT SpeechSynthesizer at a time — concurrent instances fail-fasted CI (0xC0000409).</summary>
+    static readonly SemaphoreSlim WinRtSynthGate = new(1, 1);
     readonly SemaphoreSlim _wsGate = new(1, 1);
     ClientWebSocket? _warmWs;
     CookieContainer? _warmCookies;
@@ -118,22 +120,43 @@ public sealed class EdgeTts
         Exception? last = null;
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
-        // Parallel SAPI backup — WinRT only (no STA). Never cancel mid-synth (that fail-fasted
-        // CI with 0xC0000409). If Edge wins we discard the file; we only PLAY backup when
-        // Edge misses first audio by SapiPlayIfNoEdgeFirstByteMs.
+        // Parallel SAPI backup (WinRT-only, serialized). Starts only if Edge has no first byte
+        // after ~400ms — keeps neural Edge as the normal path and avoids CI fail-fast from
+        // concurrent SpeechSynthesizer instances. Never cancel mid-synth; discard file if Edge wins.
+        var edgeGotFirstByte = 0;
+        void NoteEdgeFirst(long n)
+        {
+            Interlocked.Exchange(ref edgeGotFirstByte, 1);
+            try { onFirstAudioByte?.Invoke(n); } catch { /* */ }
+        }
+
         Task<(string? Path, int ReadyMs)>? sapiBackupTask = null;
         if (!DisableSapi)
         {
             var backupText = text;
+            var backupCt = ct;
             sapiBackupTask = Task.Run(async () =>
             {
                 var readySw = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    var wav = await SpeakWinRtToWavAsync(backupText, CancellationToken.None);
-                    if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out _))
-                        return (wav, (int)readySw.ElapsedMilliseconds);
-                    try { if (wav != null) File.Delete(wav); } catch { /* */ }
+                    // Defer: fast Edge usually lands first byte before this; skip backup then.
+                    try { await Task.Delay(400, backupCt); }
+                    catch (OperationCanceledException) { return ((string?)null, (int)readySw.ElapsedMilliseconds); }
+                    if (Volatile.Read(ref edgeGotFirstByte) != 0)
+                        return ((string?)null, (int)readySw.ElapsedMilliseconds);
+
+                    await WinRtSynthGate.WaitAsync(CancellationToken.None);
+                    try
+                    {
+                        if (Volatile.Read(ref edgeGotFirstByte) != 0)
+                            return ((string?)null, (int)readySw.ElapsedMilliseconds);
+                        var wav = await SpeakWinRtToWavUnlockedAsync(backupText, CancellationToken.None);
+                        if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out _))
+                            return (wav, (int)readySw.ElapsedMilliseconds);
+                        try { if (wav != null) File.Delete(wav); } catch { /* */ }
+                    }
+                    finally { WinRtSynthGate.Release(); }
                 }
                 catch (Exception ex)
                 {
@@ -148,7 +171,7 @@ public sealed class EdgeTts
         {
             try
             {
-                edgePath = await SpeakEdgeHedgedAsync(text, ct, onFirstAudioByte);
+                edgePath = await SpeakEdgeHedgedAsync(text, ct, NoteEdgeFirst);
             }
             catch (Exception ex)
             {
@@ -865,6 +888,14 @@ public sealed class EdgeTts
     }
 
     async Task<string?> SpeakWinRtToWavAsync(string text, CancellationToken ct)
+    {
+        await WinRtSynthGate.WaitAsync(ct);
+        try { return await SpeakWinRtToWavUnlockedAsync(text, ct); }
+        finally { WinRtSynthGate.Release(); }
+    }
+
+    /// <summary>Caller must hold <see cref="WinRtSynthGate"/>.</summary>
+    async Task<string?> SpeakWinRtToWavUnlockedAsync(string text, CancellationToken ct)
     {
         using var synth = new WinSpeech();
         try
