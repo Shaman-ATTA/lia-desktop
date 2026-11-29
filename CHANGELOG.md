@@ -6,7 +6,8 @@
 - **Filler:** prime WAV at warm; mid-answer path never re-synths filler (no Edge contention). Cut filler short the moment answer audio is ready.
 - **Arbiter:** late Edge wins as soon as it lands during backup/STA wait (answer mode).
 - **HUD:** answer text always narrated before TTS (visible during filler).
-- **Gate:** `answer_played=1` within 5000 ms on every text_ready turn; log `answer_played` / `tts_filler` / `empty_reply_fallback` (not conflated with TTS filler).
+- **Gate:** `answer_played=1` within 5000 ms **after text_ready** (not speech_end — slow Gemini must not fail a fast TTS path). Beep never counts as answer. Log `answer_after_text` / `tts_filler` / `empty_reply_fallback`.
+- Live-turn: one backoff+retry when Gemini/text_ready stalls.
 - Arbiter answer mode: `AllowBeepFallback=false`, Edge not cancelled at deadline.
 
 ## v0.7.8 — TTS arbiter · Settings update notice

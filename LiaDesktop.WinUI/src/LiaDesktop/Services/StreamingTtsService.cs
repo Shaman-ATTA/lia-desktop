@@ -12,9 +12,9 @@ namespace LiaDesktop.Services;
 public sealed class StreamingTtsService
 {
     public const int FillerDeadlineMs = 1000;
-    /// <summary>Hard ceiling for answer audio start from speech_end (gate: answer_played ≤5000).</summary>
-    public const int AnswerPlayDeadlineMs = 4800;
-    public const int AnswerBudgetMs = 4000;
+    /// <summary>Max ms after text_ready for real answer audio to start (gate: answer_played).</summary>
+    public const int AnswerAfterTextMs = 5000;
+    public const int AnswerBudgetMs = 4500;
 
     readonly EdgeTts _tts;
     readonly BargeInService _barge;
@@ -232,10 +232,12 @@ public sealed class StreamingTtsService
             if (firstByteAt == null) firstByteAt = elapsedMs();
         }
 
-        int BudgetLeft() => Math.Max(800, AnswerPlayDeadlineMs - elapsedMs());
+        // Budget is from speak start (≈ text_ready). Gate measures answer_played − text_ready ≤ 5s.
+        int RemainAfterText() =>
+            Math.Max(600, (LastTextReadyMs >= 0 ? LastTextReadyMs : elapsedMs()) + AnswerAfterTextMs - elapsedMs());
 
         var speakStart = elapsedMs();
-        var answerTask = _tts.SpeakAnswerToFileAsync(text, ct, OnFirst, BudgetLeft());
+        var answerTask = _tts.SpeakAnswerToFileAsync(text, ct, OnFirst, AnswerBudgetMs);
 
         // Wait until answer ready or filler deadline (from speak start ≈ text_ready).
         var deadlineAt = speakStart + FillerDeadlineMs;
@@ -301,18 +303,21 @@ public sealed class StreamingTtsService
             {
                 if (!answerTask.IsCompleted)
                 {
-                    await Task.WhenAny(answerTask, Task.Delay(BudgetLeft(), CancellationToken.None));
+                    var wait = Math.Min(RemainAfterText(), AnswerBudgetMs);
+                    await Task.WhenAny(answerTask, Task.Delay(wait, CancellationToken.None));
                 }
                 try { answerPath = answerTask.IsCompleted ? await answerTask : null; }
                 catch { answerPath = null; }
                 answerReady = IsPlayableAnswer(answerPath);
             }
-            if (!answerReady && BudgetLeft() > 900)
+            if (!answerReady && RemainAfterText() > 900)
             {
                 _log.Info("tts_pipeline: answer still missing — fresh Edge/SAPI retry");
                 try
                 {
-                    answerPath = await _tts.SpeakAnswerToFileAsync(text, ct, OnFirst, BudgetLeft());
+                    try { await _tts.WarmAsync(ct); } catch { /* */ }
+                    answerPath = await _tts.SpeakAnswerToFileAsync(
+                        text, ct, OnFirst, Math.Min(AnswerBudgetMs, RemainAfterText()));
                 }
                 catch { answerPath = null; }
                 answerReady = IsPlayableAnswer(answerPath);
@@ -321,18 +326,18 @@ public sealed class StreamingTtsService
 
         if (!answerReady)
         {
-            _log.Info("tts_pipeline: could not synth answer after filler — STA last try");
+            _log.Info("tts_pipeline: could not synth answer after filler — SpeakToFile last try (no beep counts)");
             try
             {
-                // SpeakToFile with beep allowed as absolute last floor for the ANSWER text
-                // (not EmptyReply phrase — we still have real text to convey somehow).
+                // Prefer real speech; beep WAV must not count as answer_played.
                 answerPath = await _tts.SpeakToFileAsync(text, ct, OnFirst);
-                answerReady = !string.IsNullOrEmpty(answerPath) && File.Exists(answerPath);
+                answerReady = IsPlayableAnswer(answerPath)
+                              && _tts.LastPathChosen is "edge-ws" or "sapi";
             }
             catch { /* */ }
         }
 
-        if (answerReady)
+        if (answerReady && _tts.LastPathChosen is "edge-ws" or "sapi")
         {
             var answerAt = elapsedMs();
             firstByteAt ??= answerAt;
@@ -358,12 +363,20 @@ public sealed class StreamingTtsService
             }
             LastAnswerPlayed = 1;
             LastAnswerPlayedMs = answerAt;
-            _log.Info($"answer_played=1 at={answerAt}ms tts_filler={LastTtsFiller} engine={_tts.LastPathChosen}");
+            _log.Info(
+                $"answer_played=1 at={answerAt}ms after_text={answerAt - Math.Max(0, LastTextReadyMs)}ms " +
+                $"tts_filler={LastTtsFiller} engine={_tts.LastPathChosen}");
         }
         else
         {
-            _log.Info("answer_played=0 — no playable answer audio");
-            try { _tts.LastPathChosen = LastTtsFiller > 0 ? "fallback-wav" : "none"; } catch { /* */ }
+            _log.Info(
+                $"answer_played=0 — no real answer audio (path={_tts.LastPathChosen} " +
+                $"filler={LastTtsFiller})");
+            if (_tts.LastPathChosen is not ("edge-ws" or "sapi"))
+            {
+                try { _tts.LastPathChosen = LastTtsFiller > 0 ? "fallback-wav" : "none"; }
+                catch { /* */ }
+            }
         }
 
         StampSentence0Marks(firstByteAt ?? elapsedMs());
