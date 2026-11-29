@@ -120,10 +120,53 @@ public sealed class EdgeTts
         }
     }
 
-    public async Task<string?> SpeakToFileAsync(
+    public Task<string?> SpeakToFileAsync(
         string text,
         CancellationToken ct = default,
         Action<long>? onFirstAudioByte = null)
+        => SpeakViaArbiterAsync(
+            text, ct, onFirstAudioByte,
+            new TtsArbiterOptions
+            {
+                EdgePlayableDeadlineMs = SapiPlayIfNoEdgeFirstByteMs,
+                EdgeAbandonMs = HedgeHardTimeoutMs,
+                BackupDeferMs = 550,
+                BackupAbandonMs = 4500,
+                StaAbandonMs = 6000,
+                OverallBudgetMs = 2800,
+                AllowBeepFallback = true,
+                CancelEdgeOnDeadline = true,
+            });
+
+    /// <summary>
+    /// Synthesize the real answer only — never a beep / EmptyReply phrase stand-in.
+    /// Keeps Edge alive past the first-audio deadline so a filler («Секунду...») can play
+    /// while neural audio catches up. Returns null if nothing playable within the budget.
+    /// </summary>
+    public Task<string?> SpeakAnswerToFileAsync(
+        string text,
+        CancellationToken ct = default,
+        Action<long>? onFirstAudioByte = null,
+        int budgetMs = 4500)
+        => SpeakViaArbiterAsync(
+            text, ct, onFirstAudioByte,
+            new TtsArbiterOptions
+            {
+                EdgePlayableDeadlineMs = SapiPlayIfNoEdgeFirstByteMs,
+                EdgeAbandonMs = Math.Max(HedgeHardTimeoutMs, budgetMs),
+                BackupDeferMs = 400,
+                BackupAbandonMs = 4000,
+                StaAbandonMs = 5000,
+                OverallBudgetMs = budgetMs,
+                AllowBeepFallback = false,
+                CancelEdgeOnDeadline = false,
+            });
+
+    async Task<string?> SpeakViaArbiterAsync(
+        string text,
+        CancellationToken ct,
+        Action<long>? onFirstAudioByte,
+        TtsArbiterOptions options)
     {
         text = Regex.Replace(text, @"\s+", " ").Trim();
         if (string.IsNullOrEmpty(text)) return null;
@@ -131,8 +174,6 @@ public sealed class EdgeTts
         LastConnectMs = LastFirstByteMs = -1;
         LastPathChosen = "none";
 
-        // Single-owner state machine: Edge primary → WinRT backup → STA → pre-rendered WAV.
-        // Never returns without a playable file (fallback-wav last resort ⇒ engine≠none).
         ITtsSynthEngine edgeEngine = DisableWebSocket
             ? new NullEngine("edge-ws")
             : new DelegateEngine("edge-ws", (t, token) => SpeakEdgeHedgedAsync(t, token, n =>
@@ -172,15 +213,7 @@ public sealed class EdgeTts
             staEngine,
             fallbackWav: TtsFallbackWav.WriteBeepWav,
             playable: new TtsAudioGatePlayable(),
-            options: new TtsArbiterOptions
-            {
-                EdgePlayableDeadlineMs = SapiPlayIfNoEdgeFirstByteMs,
-                EdgeAbandonMs = HedgeHardTimeoutMs,
-                BackupDeferMs = 550,
-                BackupAbandonMs = 4500,
-                StaAbandonMs = 6000,
-                OverallBudgetMs = 2800,
-            },
+            options: options,
             log: msg => _log.Info(msg));
 
         TtsArbiterResult result;
@@ -192,14 +225,28 @@ public sealed class EdgeTts
         {
             _log.Error("tts arbiter", OneLine(ex.Message));
             AppLog.WriteCrash("tts-arbiter", ex);
-            result = new TtsArbiterResult
+            if (options.AllowBeepFallback)
             {
-                Path = TtsFallbackWav.WriteBeepWav(),
-                Engine = "fallback-wav",
-                ConnectMs = 0,
-                FirstByteMs = 0,
-                PhaseLog = "arbiter-exception",
-            };
+                result = new TtsArbiterResult
+                {
+                    Path = TtsFallbackWav.WriteBeepWav(),
+                    Engine = "fallback-wav",
+                    ConnectMs = 0,
+                    FirstByteMs = 0,
+                    PhaseLog = "arbiter-exception",
+                };
+            }
+            else
+            {
+                result = new TtsArbiterResult
+                {
+                    Path = null,
+                    Engine = "none",
+                    ConnectMs = 0,
+                    FirstByteMs = 0,
+                    PhaseLog = "arbiter-exception",
+                };
+            }
         }
 
         if (SelfTestSynthDelayMs > 0)
@@ -213,11 +260,14 @@ public sealed class EdgeTts
         LastFirstByteMs = result.FirstByteMs;
         if (result.Engine == "edge-ws")
             LastVoiceName = VoiceOverride ?? Voice;
-        try { onFirstAudioByte?.Invoke(new FileInfo(result.Path).Length); } catch { /* */ }
+        if (!string.IsNullOrEmpty(result.Path) && File.Exists(result.Path))
+        {
+            try { onFirstAudioByte?.Invoke(new FileInfo(result.Path).Length); } catch { /* */ }
+        }
         _log.Info(
             $"tts_path_chosen={result.Engine} voice={LastVoiceName} " +
             $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms " +
-            $"file={Path.GetFileName(result.Path)} phases={result.PhaseLog}");
+            $"file={Path.GetFileName(result.Path ?? "")} phases={result.PhaseLog}");
         return result.Path;
     }
 

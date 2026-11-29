@@ -402,9 +402,9 @@ public static partial class SelfTestRunner
             var vi = FileVersionInfo.GetVersionInfo(exe);
             var ver = vi.FileVersion ?? vi.ProductVersion ?? "";
             L($"update_upgrade_exists: installed FileVersion={ver}");
-            if (!ver.StartsWith("0.7.8", StringComparison.Ordinal))
+            if (!ver.StartsWith("0.7.9", StringComparison.Ordinal))
             {
-                L($"FAIL update_upgrade_exists: expected 0.7.8*, got {ver}");
+                L($"FAIL update_upgrade_exists: expected 0.7.9*, got {ver}");
                 return 1;
             }
 
@@ -522,7 +522,7 @@ public static partial class SelfTestRunner
                 return 1;
 
             var port = FreePort();
-            server = StartFakeRelease(port, "v0.7.9", newerSetup, badSha: false, L);
+            server = StartFakeRelease(port, "v0.8.0", newerSetup, badSha: false, L);
             if (server == null) return 1;
             if (!await WaitHttpOk($"http://127.0.0.1:{port}/_control/health", 15_000))
             {
@@ -560,9 +560,9 @@ public static partial class SelfTestRunner
                     {
                         var vi = FileVersionInfo.GetVersionInfo(exe);
                         L($"update_e2e: FileVersion after={vi.FileVersion}");
-                        if (!(vi.FileVersion ?? "").StartsWith("0.7.9", StringComparison.Ordinal))
+                        if (!(vi.FileVersion ?? "").StartsWith("0.8.0", StringComparison.Ordinal))
                         {
-                            L($"FAIL update_e2e: expected 0.7.9* got {vi.FileVersion}");
+                            L($"FAIL update_e2e: expected 0.8.0* got {vi.FileVersion}");
                             return 1;
                         }
                         L("update_e2e: PASS");
@@ -577,7 +577,7 @@ public static partial class SelfTestRunner
                     if (File.Exists(exe))
                     {
                         var ver = FileVersionInfo.GetVersionInfo(exe).FileVersion ?? "";
-                        if (ver.StartsWith("0.7.9", StringComparison.Ordinal) &&
+                        if (ver.StartsWith("0.8.0", StringComparison.Ordinal) &&
                             !File.Exists(Path.Combine(e2eDir, "update-e2e-pending.json")))
                         {
                             L($"update_e2e: FileVersion={ver} pending cleared — launching to complete marker");
@@ -588,12 +588,12 @@ public static partial class SelfTestRunner
                                 UseShellExecute = false,
                             });
                             // env not inherited for marker path — pending already gone; write PASS ourselves
-                            File.WriteAllText(marker, $"update_e2e: PASS version=0.7.9 (install verified)\n");
+                            File.WriteAllText(marker, $"update_e2e: PASS version=0.8.0 (install verified)\n");
                             try { p?.Kill(entireProcessTree: true); } catch { /* */ }
                             L("update_e2e: PASS");
                             return 0;
                         }
-                        if (ver.StartsWith("0.7.9", StringComparison.Ordinal))
+                        if (ver.StartsWith("0.8.0", StringComparison.Ordinal))
                         {
                             // Version bumped but pending still there — relaunch so TryComplete runs
                             L($"update_e2e: FileVersion={ver} pending still present — relaunch");
@@ -662,9 +662,9 @@ public static partial class SelfTestRunner
         }
         foreach (var c in new[]
                  {
-                     Path.Combine(Environment.CurrentDirectory, "LiaDesktop-0.7.8-setup.exe"),
-                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "LiaDesktop-0.7.8-setup.exe")),
-                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "LiaDesktop-0.7.8-setup.exe")),
+                     Path.Combine(Environment.CurrentDirectory, "LiaDesktop-0.7.9-setup.exe"),
+                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "LiaDesktop-0.7.9-setup.exe")),
+                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "LiaDesktop-0.7.9-setup.exe")),
                  })
         {
             if (File.Exists(c))
@@ -677,20 +677,20 @@ public static partial class SelfTestRunner
         var dir = new DirectoryInfo(Environment.CurrentDirectory);
         for (var i = 0; i < 6 && dir != null; i++, dir = dir.Parent)
         {
-            var p = Path.Combine(dir.FullName, "LiaDesktop-0.7.8-setup.exe");
+            var p = Path.Combine(dir.FullName, "LiaDesktop-0.7.9-setup.exe");
             if (File.Exists(p))
             {
                 L($"update: setup={p}");
                 return p;
             }
-            var art = Path.Combine(dir.FullName, "artifacts", "LiaDesktop-0.7.8-setup.exe");
+            var art = Path.Combine(dir.FullName, "artifacts", "LiaDesktop-0.7.9-setup.exe");
             if (File.Exists(art))
             {
                 L($"update: setup={art}");
                 return art;
             }
         }
-        L("FAIL update: LiaDesktop-0.7.8-setup.exe not found (set LIA_SETUP_EXE)");
+        L("FAIL update: LiaDesktop-0.7.9-setup.exe not found (set LIA_SETUP_EXE)");
         return null;
     }
 
@@ -702,7 +702,7 @@ public static partial class SelfTestRunner
             L($"update_e2e: payload={env}");
             return env;
         }
-        foreach (var name in new[] { "LiaDesktop-0.7.9-setup.exe", "LiaDesktop-update-payload-setup.exe" })
+        foreach (var name in new[] { "LiaDesktop-0.8.0-setup.exe", "LiaDesktop-update-payload-setup.exe" })
         {
             var dir = new DirectoryInfo(Environment.CurrentDirectory);
             for (var i = 0; i < 6 && dir != null; i++, dir = dir.Parent)
@@ -721,7 +721,7 @@ public static partial class SelfTestRunner
                 }
             }
         }
-        L("FAIL update_e2e: payload setup missing (set LIA_UPDATE_E2E_SETUP to 0.7.9 installer)");
+        L("FAIL update_e2e: payload setup missing (set LIA_UPDATE_E2E_SETUP to 0.8.0 installer)");
         return null;
     }
 
@@ -745,7 +745,7 @@ public static partial class SelfTestRunner
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("LiaDesktop-SelfTest/0.7.8");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("LiaDesktop-SelfTest/0.7.9");
             var bytes = await http.GetByteArrayAsync(url);
             await File.WriteAllBytesAsync(cache, bytes);
             L($"update_upgrade_exists: downloaded {bytes.Length} bytes");

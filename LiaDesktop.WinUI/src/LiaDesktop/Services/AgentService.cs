@@ -125,6 +125,9 @@ public sealed class AgentService
 
     public const string EmptyReplyFallbackPhrase = "Не получилось ответить, повтори, пожалуйста.";
 
+    /// <summary>Spoken while the real answer is still synthesizing (Edge late). Not an empty-reply.</summary>
+    public const string TtsFillerPhrase = "Секунду…";
+
     public static bool IsStopPhrase(string text) => StopRe.IsMatch(text);
     public static bool IsClearMemoryPhrase(string text) => ClearMemRe.IsMatch(text?.Trim() ?? "");
 
@@ -251,11 +254,12 @@ public sealed class AgentService
     async Task SpeakReplyAsync(string reply, CancellationToken ct)
     {
         _activeReply = reply;
+        // Always push answer text to the HUD before / regardless of TTS path (filler vs neural).
         Narrate?.Invoke(reply);
         _log.Info(reply.Length > 160 ? reply[..160] + "…" : reply);
 
         // Sentence pipeline: synth+play sentence 1 ASAP, prefetch the rest (ordered).
-        // Returns after pipeline completes or is barged/cancelled.
+        // Late Edge → «Секунду…» filler then real answer audio; EmptyReply phrase only when no text.
         try
         {
             await _streamTts.SpeakAsync(reply, ct);

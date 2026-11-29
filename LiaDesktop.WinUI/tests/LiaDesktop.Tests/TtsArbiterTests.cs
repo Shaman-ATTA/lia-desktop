@@ -154,7 +154,8 @@ public class TtsArbiterTests
 
         var r = await Build(edge, backup, sta: null).RunAsync("empty");
         Assert.Equal("sapi", r.Engine);
-        Assert.True(new FileInfo(r.Path).Length >= 10_000);
+        Assert.False(string.IsNullOrEmpty(r.Path));
+        Assert.True(new FileInfo(r.Path!).Length >= 10_000);
     }
 
     [Fact]
@@ -241,8 +242,58 @@ public class TtsArbiterTests
         sw.Stop();
 
         Assert.Equal("fallback-wav", r.Engine);
+        Assert.NotNull(r.Path);
         Assert.True(new FileInfo(r.Path).Length >= 10_000);
         Assert.True(sw.ElapsedMilliseconds < BudgetMs);
+    }
+
+    [Fact]
+    public async Task AnswerMode_allFail_returns_none_not_beep()
+    {
+        var opts = new TtsArbiterOptions
+        {
+            EdgePlayableDeadlineMs = 100,
+            EdgeAbandonMs = 200,
+            BackupDeferMs = 20,
+            BackupAbandonMs = 100,
+            StaAbandonMs = 100,
+            OverallBudgetMs = 800,
+            AllowBeepFallback = false,
+            CancelEdgeOnDeadline = false,
+        };
+        var edge = new FakeEngine("edge-ws", (_, _) => Task.FromResult<string?>(null));
+        var backup = new FakeEngine("sapi", (_, _) => Task.FromResult<string?>(null));
+        var sta = new FakeEngine("sapi", (_, _) => Task.FromResult<string?>(null));
+        var r = await Build(edge, backup, sta, opts).RunAsync("answer-mode");
+        Assert.Equal("none", r.Engine);
+        Assert.True(string.IsNullOrEmpty(r.Path));
+        Assert.Contains("NoBeepAnswerMode", r.PhaseLog);
+    }
+
+    [Fact]
+    public async Task AnswerMode_lateEdge_still_returns_edge()
+    {
+        var opts = new TtsArbiterOptions
+        {
+            EdgePlayableDeadlineMs = 80,
+            EdgeAbandonMs = 900,
+            BackupDeferMs = 500,
+            BackupAbandonMs = 50,
+            StaAbandonMs = 50,
+            OverallBudgetMs = 1200,
+            AllowBeepFallback = false,
+            CancelEdgeOnDeadline = false,
+        };
+        var edge = new FakeEngine("edge-ws", async (_, _) =>
+        {
+            await Task.Delay(250); // past deadline, before overall budget
+            return WritePlayable("late-edge");
+        });
+        var backup = new FakeEngine("sapi", (_, _) => Task.FromResult<string?>(null));
+        var r = await Build(edge, backup, null, opts).RunAsync("late");
+        Assert.Equal("edge-ws", r.Engine);
+        Assert.True(File.Exists(r.Path));
+        Assert.Contains("LateEdgePlayable", r.PhaseLog);
     }
 
     [Fact]

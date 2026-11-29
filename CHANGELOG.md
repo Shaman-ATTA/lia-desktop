@@ -1,6 +1,13 @@
 # Changelog
 
-## v0.7.8 — TTS tail latency · Settings update notice
+## v0.7.9 — filler then real answer · answer_played gate
+
+- **TTS:** if Edge misses the first-audio deadline, play «Секунду…» while neural/SAPI keep synthesizing the **real** reply, then play the answer. Never drop Gemini text for a beep. «Не получилось ответить…» only when there is no answer text.
+- **HUD:** answer text always narrated before TTS (visible during filler).
+- **Gate:** `answer_played=1` within 5000 ms on every text_ready turn; log `answer_played` / `tts_filler` / `empty_reply_fallback` (not conflated with TTS filler).
+- Arbiter answer mode: `AllowBeepFallback=false`, Edge not cancelled at deadline.
+
+## v0.7.8 — TTS arbiter · Settings update notice
 
 - **TTS:** single-owner `TtsArbiter` state machine — Edge primary; if no **playable** Edge audio by ~1 s → WinRT backup → STA → pre-rendered fallback WAV (never `engine=none`). Hung engines abandoned (not cancelled mid-synth). Offline unit matrix covers Edge ok/slow/zombie/partial/empty, WinRT hang/throw, SAPI hang, all-fail. Lip sync on every played turn; live_turn requires ≥8/10 `engine=edge-ws`.
 - **Empty reply:** automatic model retry, then spoken fallback «Не получилось ответить, повтори, пожалуйста.»; counts logged as `empty_reply` / `model_retry` / `fallback`. Included in live_turn e2e (speech_end→first audio); gate does not re-roll turns.

@@ -80,19 +80,25 @@ public static partial class SelfTestRunner
 
             var engines = new List<string>();
             var lipTicks = new List<int>();
+            var answerPlayedFlags = new List<int>();
+            var answerPlayedMsList = new List<int>();
 
             void LogTurn(int i, int firstAudioMs, int playbackMs, string engine, int lips)
             {
                 var tText = s.Turn.TextReadyMs >= 0 ? s.Turn.TextReadyMs : s.Agent.StreamTts.LastTextReadyMs;
                 var tConn = s.Turn.TtsConnectMs;
                 var tByte = s.Turn.FirstAudioMs >= 0 ? s.Turn.FirstAudioMs : s.Agent.StreamTts.LastFirstAudioByteMs;
+                var answerPlayed = s.Agent.StreamTts.LastAnswerPlayed;
+                var answerAt = s.Agent.StreamTts.LastAnswerPlayedMs;
+                var ttsFiller = s.Agent.StreamTts.LastTtsFiller;
                 L(
                     $"live_turn_latency: turn[{i}] " +
                     $"t_text_ready={tText}ms t_tts_connect={tConn}ms t_first_byte={tByte}ms " +
                     $"t_playback_start={playbackMs}ms engine={engine} lip_sync_ticks={lips} " +
                     $"speech_end_to_first_audio={firstAudioMs}ms " +
+                    $"answer_played={answerPlayed} answer_played_ms={answerAt} tts_filler={ttsFiller} " +
                     $"empty_reply={s.Agent.LastEmptyReplyCount} model_retry={s.Agent.LastModelRetryCount} " +
-                    $"fallback={(s.Agent.LastUsedEmptyReplyFallback ? 1 : 0)}");
+                    $"empty_reply_fallback={(s.Agent.LastUsedEmptyReplyFallback ? 1 : 0)}");
             }
 
             for (var i = 0; i < prompts.Length; i++)
@@ -128,16 +134,20 @@ public static partial class SelfTestRunner
                     ? s.Tts.LastPathChosen
                     : "none";
                 var lips = s.Agent.StreamTts.LastLipSyncTicks;
+                var ap = s.Agent.StreamTts.LastAnswerPlayed;
+                var apMs = s.Agent.StreamTts.LastAnswerPlayedMs;
                 if (engine == "none")
                 {
                     L(
                         $"live_turn_latency: turn[{i}] diag path_chosen={s.Tts.LastPathChosen} " +
                         $"stream_first={s.Agent.StreamTts.LastFirstAudioByteMs} " +
                         $"stream_play={s.Agent.StreamTts.LastPlaybackStartMs} " +
-                        $"lips={lips}");
+                        $"lips={lips} answer_played={ap}");
                 }
                 engines.Add(engine);
                 lipTicks.Add(lips);
+                answerPlayedFlags.Add(ap);
+                answerPlayedMsList.Add(apMs);
                 samples.Add(firstAudio);
                 LogTurn(i, firstAudio, playback, engine, lips);
                 await Task.Delay(firstAudio < 0 || firstAudio > 2500 ? 3000 : 1800);
@@ -156,6 +166,9 @@ public static partial class SelfTestRunner
             L(
                 $"live_turn_latency: engines=[{string.Join(",", engines)}] " +
                 $"edge_ws={edgeN} sapi={sapiN} fallback_wav={fallbackN} none={noneN}");
+            L(
+                $"live_turn_latency: answer_played=[{string.Join(",", answerPlayedFlags)}] " +
+                $"answer_played_ms=[{string.Join(",", answerPlayedMsList)}]");
 
             var sorted = samples.OrderBy(x => x).ToList();
             var median = sorted.Count % 2 == 1
@@ -181,6 +194,22 @@ public static partial class SelfTestRunner
                     return 1;
                 }
             }
+            // text_ready turns must deliver the REAL answer audio (not just filler) within 5s.
+            for (var i = 0; i < answerPlayedFlags.Count; i++)
+            {
+                if (answerPlayedFlags[i] != 1)
+                {
+                    L($"FAIL live_turn_latency: turn[{i}] answer_played=0 (text_ready requires real answer audio)");
+                    return 1;
+                }
+                if (answerPlayedMsList[i] < 0 || answerPlayedMsList[i] > 5000)
+                {
+                    L(
+                        $"FAIL live_turn_latency: turn[{i}] answer_played_ms={answerPlayedMsList[i]} " +
+                        "(must be within 5000ms of speech_end)");
+                    return 1;
+                }
+            }
             if (median > 2500)
             {
                 L($"FAIL live_turn_latency: median={median}ms > 2500");
@@ -193,7 +222,7 @@ public static partial class SelfTestRunner
             }
             L(
                 $"live_turn_latency: PASS median={median}ms max={max}ms " +
-                $"edge_ws={edgeN} sapi={sapiN} samples=[{string.Join(",", samples)}]");
+                $"edge_ws={edgeN} sapi={sapiN} answer_played=10/10 samples=[{string.Join(",", samples)}]");
             return 0;
         }
         catch (Exception ex)

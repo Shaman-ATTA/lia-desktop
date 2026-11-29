@@ -37,11 +37,24 @@ public sealed class TtsArbiterOptions
 
     /// <summary>Hard ceiling for the whole arbitration (fallback fires at or before this).</summary>
     public int OverallBudgetMs { get; init; } = 2800;
+
+    /// <summary>
+    /// When true (default), last resort is a pre-rendered beep. When false (answer synth),
+    /// return <c>engine=none</c> / null path so the caller can play «Секунду...» filler and
+    /// keep waiting / retry — never substitute a beep for real answer text.
+    /// </summary>
+    public bool AllowBeepFallback { get; init; } = true;
+
+    /// <summary>
+    /// When true, cancel the Edge attempt at the playable deadline. Answer mode sets false so
+    /// a late neural file can still be stashed and played after a filler phrase.
+    /// </summary>
+    public bool CancelEdgeOnDeadline { get; init; } = true;
 }
 
 public sealed class TtsArbiterResult
 {
-    public required string Path { get; init; }
+    public string? Path { get; init; }
     public required string Engine { get; init; }
     public int ConnectMs { get; init; }
     public int FirstByteMs { get; init; }
@@ -176,8 +189,11 @@ public sealed class TtsArbiter
                         if (elapsed >= deadlineAt)
                         {
                             phases.Add($"EdgeDeadline@{elapsed}");
-                            try { edgeCts.Cancel(); } catch { /* */ }
-                            // Keep waiting in background; stash if it completes playable before fallback.
+                            if (_opt.CancelEdgeOnDeadline)
+                            {
+                                try { edgeCts.Cancel(); } catch { /* */ }
+                            }
+                            // Stash late playable Edge (answer mode keeps the socket alive).
                             _ = edgeTask.ContinueWith(t =>
                             {
                                 try
@@ -186,7 +202,8 @@ public sealed class TtsArbiter
                                         && _playable.IsPlayable(t.Result))
                                         lateEdgePath = t.Result;
                                     else if (t.Status == TaskStatus.RanToCompletion
-                                             && !string.IsNullOrEmpty(t.Result))
+                                             && !string.IsNullOrEmpty(t.Result)
+                                             && _opt.CancelEdgeOnDeadline)
                                         File.Delete(t.Result!);
                                 }
                                 catch { /* */ }
@@ -294,6 +311,14 @@ public sealed class TtsArbiter
                         phase = Phase.Done;
                         break;
                     }
+                    if (!_opt.AllowBeepFallback)
+                    {
+                        chosenPath = null;
+                        chosenEngine = "none";
+                        phases.Add("NoBeepAnswerMode");
+                        phase = Phase.Done;
+                        break;
+                    }
                     var path = _fallbackWav();
                     if (!_playable.IsPlayable(path))
                         path = TtsFallbackWav.WriteBeepWav();
@@ -316,12 +341,19 @@ public sealed class TtsArbiter
             }
         }
 
-        if (string.IsNullOrEmpty(chosenPath) || !_playable.IsPlayable(chosenPath))
+        if ((string.IsNullOrEmpty(chosenPath) || !_playable.IsPlayable(chosenPath))
+            && _opt.AllowBeepFallback)
         {
             chosenPath = TtsFallbackWav.WriteBeepWav();
             chosenEngine = "fallback-wav";
             firstByteMs = (int)sw.ElapsedMilliseconds;
             phases.Add("ForcedBeep");
+        }
+        else if (string.IsNullOrEmpty(chosenPath) || !_playable.IsPlayable(chosenPath))
+        {
+            chosenPath = null;
+            chosenEngine = "none";
+            phases.Add("NoAudio");
         }
 
         var logLine = string.Join(" → ", phases);
@@ -329,7 +361,7 @@ public sealed class TtsArbiter
 
         return new TtsArbiterResult
         {
-            Path = chosenPath!,
+            Path = chosenPath,
             Engine = chosenEngine,
             ConnectMs = Math.Max(0, firstByteMs),
             FirstByteMs = Math.Max(0, firstByteMs),
