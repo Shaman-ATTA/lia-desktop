@@ -165,22 +165,18 @@ public sealed class EdgeTts
                 var readySw = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    // Defer: warm Edge usually lands first byte before this; skip backup then.
-                    await Task.Delay(200);
+                    // Defer past typical warm-Edge first byte (~50–150ms) so neural stays default
+                    // and we rarely take WinRtSynthGate on the happy path.
+                    await Task.Delay(550);
                     if (Volatile.Read(ref edgeGotFirstByte) != 0)
                         return ((string?)null, (int)readySw.ElapsedMilliseconds);
 
-                    await WinRtSynthGate.WaitAsync(CancellationToken.None);
-                    try
-                    {
-                        if (Volatile.Read(ref edgeGotFirstByte) != 0)
-                            return ((string?)null, (int)readySw.ElapsedMilliseconds);
-                        var wav = await SpeakWinRtToWavUnlockedAsync(backupText, CancellationToken.None);
-                        if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out _))
-                            return (wav, (int)readySw.ElapsedMilliseconds);
-                        try { if (wav != null) File.Delete(wav); } catch { /* */ }
-                    }
-                    finally { WinRtSynthGate.Release(); }
+                    // Timed WinRT (abandon-on-timeout releases gate when orphan completes).
+                    var wav = await SpeakWinRtToWavAsync(
+                        backupText, CancellationToken.None, timeoutMs: 4500);
+                    if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out _))
+                        return (wav, (int)readySw.ElapsedMilliseconds);
+                    try { if (wav != null) File.Delete(wav); } catch { /* */ }
                 }
                 catch (Exception ex)
                 {
@@ -257,11 +253,12 @@ public sealed class EdgeTts
         }
 
         // 2) No playable Edge by deadline → PLAY parallel SAPI backup (robotic only then).
+        // Budget: speech_end→first_audio ≤3500; text_ready is ~500–900ms, so ~2.5s TTS headroom.
         if (sapiBackupTask != null && edgePlayable == null)
         {
             try
             {
-                var remain = Math.Max(0, 1500 - (int)sw.ElapsedMilliseconds);
+                var remain = Math.Max(0, 2600 - (int)sw.ElapsedMilliseconds);
                 if (!sapiBackupTask.IsCompleted && remain > 0)
                     await Task.WhenAny(sapiBackupTask, Task.Delay(remain));
                 if (sapiBackupTask.IsCompleted)
@@ -293,15 +290,28 @@ public sealed class EdgeTts
             }
         }
 
-        // 2b) Parallel backup empty — sequential offline synth (own budget; not speak/hedge CTS).
+        // 2b) Parallel backup empty — System.Speech/COM first if WinRT gate is busy (orphaned
+        // backup), else full ViaSapi. Own budget; never the speak/hedge CTS.
         if (!DisableSapi && edgePlayable == null)
         {
             try
             {
                 try { RotateSapiSta("sequential-after-edge-miss"); } catch { /* */ }
                 var seqSw = System.Diagnostics.Stopwatch.StartNew();
-                using var seqCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var wav = await ViaSapiAsync(text, seqCts.Token);
+                using var seqCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                string? wav = null;
+                // If WinRT gate is held by an abandoned backup, skip WinRT and use STA voices.
+                var winrtBusy = !WinRtSynthGate.Wait(0);
+                if (!winrtBusy) WinRtSynthGate.Release();
+                if (winrtBusy)
+                {
+                    _log.Info("tts sequential: WinRT gate busy — System.Speech/COM only");
+                    wav = await ViaSapiStaOnlyAsync(text, seqCts.Token);
+                }
+                else
+                {
+                    wav = await ViaSapiAsync(text, seqCts.Token);
+                }
                 if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out var sapiOk))
                 {
                     try { edgeCts.Cancel(); } catch { /* */ }
@@ -742,7 +752,7 @@ public sealed class EdgeTts
         try
         {
             ct.ThrowIfCancellationRequested();
-            var path = await SpeakWinRtToWavAsync(text, ct);
+            var path = await SpeakWinRtToWavAsync(text, ct, timeoutMs: 4500);
             if (path != null)
             {
                 if (string.IsNullOrEmpty(LastVoiceName))
@@ -757,6 +767,17 @@ public sealed class EdgeTts
             AppLog.WriteCrash("tts-winrt", ex);
         }
 
+        var sta = await ViaSapiStaOnlyAsync(text, ct);
+        if (sta != null) return sta;
+        errors.Add("STA: null");
+        _log.Error("TTS SAPI unavailable", string.Join(" | ", errors));
+        return null;
+    }
+
+    /// <summary>System.Speech + COM SAPI only (skip WinRT) — used when WinRtSynthGate is busy.</summary>
+    async Task<string?> ViaSapiStaOnlyAsync(string text, CancellationToken ct)
+    {
+        var errors = new List<string>();
         try
         {
             string? voiceName = null;
@@ -805,7 +826,8 @@ public sealed class EdgeTts
             AppLog.WriteCrash("tts-com-sapi", ex);
         }
 
-        _log.Error("TTS SAPI unavailable", string.Join(" | ", errors));
+        if (errors.Count > 0)
+            _log.Info("tts STA-only fail: " + string.Join(" | ", errors));
         return null;
     }
 
@@ -973,11 +995,47 @@ public sealed class EdgeTts
         return outPath;
     }
 
-    async Task<string?> SpeakWinRtToWavAsync(string text, CancellationToken ct)
+    /// <summary>
+    /// WinRT synth with a hard timeout. On timeout we abandon the in-flight synth and release
+    /// the gate when that orphan completes — never cancel mid-Synthesize (0xC0000409 on CI)
+    /// and never hold <see cref="WinRtSynthGate"/> forever.
+    /// </summary>
+    async Task<string?> SpeakWinRtToWavAsync(
+        string text, CancellationToken ct, int timeoutMs = 4500)
     {
         await WinRtSynthGate.WaitAsync(ct);
-        try { return await SpeakWinRtToWavUnlockedAsync(text, ct); }
-        finally { WinRtSynthGate.Release(); }
+        var holding = true;
+        try
+        {
+            // Synth itself is uncancellable; we only abandon waiting for it.
+            var synthTask = SpeakWinRtToWavUnlockedAsync(text, CancellationToken.None);
+            var finished = await Task.WhenAny(synthTask, Task.Delay(timeoutMs, ct));
+            if (finished != synthTask)
+            {
+                holding = false;
+                _ = synthTask.ContinueWith(t =>
+                {
+                    try
+                    {
+                        if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
+                            File.Delete(t.Result);
+                    }
+                    catch { /* */ }
+                    try { WinRtSynthGate.Release(); } catch { /* */ }
+                }, TaskContinuationOptions.None);
+                _log.Info($"tts WinRT abandon after {timeoutMs}ms (gate frees when orphan ends)");
+                ct.ThrowIfCancellationRequested();
+                return null;
+            }
+            return await synthTask;
+        }
+        finally
+        {
+            if (holding)
+            {
+                try { WinRtSynthGate.Release(); } catch { /* */ }
+            }
+        }
     }
 
     /// <summary>Caller must hold <see cref="WinRtSynthGate"/>.</summary>

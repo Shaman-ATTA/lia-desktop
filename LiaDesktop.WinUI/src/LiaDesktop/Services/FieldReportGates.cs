@@ -128,6 +128,14 @@ public static partial class SelfTestRunner
                     ? s.Tts.LastPathChosen
                     : "none";
                 var lips = s.Agent.StreamTts.LastLipSyncTicks;
+                if (engine == "none")
+                {
+                    L(
+                        $"live_turn_latency: turn[{i}] diag path_chosen={s.Tts.LastPathChosen} " +
+                        $"stream_first={s.Agent.StreamTts.LastFirstAudioByteMs} " +
+                        $"stream_play={s.Agent.StreamTts.LastPlaybackStartMs} " +
+                        $"lips={lips}");
+                }
                 engines.Add(engine);
                 lipTicks.Add(lips);
                 samples.Add(firstAudio);
