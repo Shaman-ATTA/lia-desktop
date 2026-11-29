@@ -235,8 +235,36 @@ public sealed class TtsArbiter
                         Math.Min(
                             _opt.BackupDeferMs + _opt.BackupAbandonMs - elapsed,
                             _opt.OverallBudgetMs - elapsed));
-                    if (waitMs > 0 && !backupTask.IsCompleted)
-                        await Task.WhenAny(backupTask, Task.Delay(waitMs, CancellationToken.None));
+                    var backupDeadline = (int)sw.ElapsedMilliseconds + waitMs;
+                    // Prefer late Edge as soon as it lands — do not sit on backup/STA after neural is ready.
+                    while ((int)sw.ElapsedMilliseconds < backupDeadline)
+                    {
+                        if (edgeTask.IsCompleted)
+                        {
+                            try
+                            {
+                                var ep = await edgeTask;
+                                if (_playable.IsPlayable(ep)) lateEdgePath = ep;
+                            }
+                            catch { /* */ }
+                        }
+                        if (TryTakeLateEdge(ref lateEdgePath, ref chosenPath, ref chosenEngine,
+                                ref firstByteMs, phases, sw, "LateEdgeDuringBackup"))
+                        {
+                            phase = Phase.Done;
+                            break;
+                        }
+                        if (backupTask.IsCompleted) break;
+                        await Task.WhenAny(backupTask, edgeTask, Task.Delay(40, CancellationToken.None));
+                    }
+                    if (phase == Phase.Done) break;
+
+                    if (TryTakeLateEdge(ref lateEdgePath, ref chosenPath, ref chosenEngine,
+                            ref firstByteMs, phases, sw, "LateEdgeBeforeBackup"))
+                    {
+                        phase = Phase.Done;
+                        break;
+                    }
 
                     if (backupTask.IsCompleted)
                     {
@@ -274,7 +302,36 @@ public sealed class TtsArbiter
                         50,
                         Math.Min(_opt.StaAbandonMs, _opt.OverallBudgetMs - (int)sw.ElapsedMilliseconds));
                     var staTask = SafeSynth(_sta, text, CancellationToken.None);
-                    await Task.WhenAny(staTask, Task.Delay(remain, CancellationToken.None));
+                    var staDeadline = (int)sw.ElapsedMilliseconds + remain;
+                    while ((int)sw.ElapsedMilliseconds < staDeadline)
+                    {
+                        if (edgeTask.IsCompleted)
+                        {
+                            try
+                            {
+                                var ep = await edgeTask;
+                                if (_playable.IsPlayable(ep)) lateEdgePath = ep;
+                            }
+                            catch { /* */ }
+                        }
+                        if (TryTakeLateEdge(ref lateEdgePath, ref chosenPath, ref chosenEngine,
+                                ref firstByteMs, phases, sw, "LateEdgeDuringSta"))
+                        {
+                            phase = Phase.Done;
+                            break;
+                        }
+                        if (staTask.IsCompleted) break;
+                        await Task.WhenAny(staTask, edgeTask, Task.Delay(40, CancellationToken.None));
+                    }
+                    if (phase == Phase.Done) break;
+
+                    if (TryTakeLateEdge(ref lateEdgePath, ref chosenPath, ref chosenEngine,
+                            ref firstByteMs, phases, sw, "LateEdgeBeforeSta"))
+                    {
+                        phase = Phase.Done;
+                        break;
+                    }
+
                     if (staTask.IsCompleted)
                     {
                         var path = await staTask;
@@ -367,6 +424,23 @@ public sealed class TtsArbiter
             FirstByteMs = Math.Max(0, firstByteMs),
             PhaseLog = logLine,
         };
+    }
+
+    bool TryTakeLateEdge(
+        ref string? lateEdgePath,
+        ref string? chosenPath,
+        ref string chosenEngine,
+        ref int firstByteMs,
+        List<string> phases,
+        Stopwatch sw,
+        string phaseTag)
+    {
+        if (!_playable.IsPlayable(lateEdgePath)) return false;
+        chosenPath = lateEdgePath!;
+        chosenEngine = _edge.Name;
+        firstByteMs = (int)sw.ElapsedMilliseconds;
+        phases.Add($"{phaseTag}@{firstByteMs}");
+        return true;
     }
 
     static async Task<string?> SafeSynth(

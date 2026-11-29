@@ -3,6 +3,8 @@
 ## v0.7.9 — filler then real answer · answer_played gate
 
 - **TTS:** if Edge misses the first-audio deadline, play «Секунду…» while neural/SAPI keep synthesizing the **real** reply, then play the answer. Never drop Gemini text for a beep. «Не получилось ответить…» only when there is no answer text.
+- **Filler:** prime WAV at warm; mid-answer path never re-synths filler (no Edge contention). Cut filler short the moment answer audio is ready.
+- **Arbiter:** late Edge wins as soon as it lands during backup/STA wait (answer mode).
 - **HUD:** answer text always narrated before TTS (visible during filler).
 - **Gate:** `answer_played=1` within 5000 ms on every text_ready turn; log `answer_played` / `tts_filler` / `empty_reply_fallback` (not conflated with TTS filler).
 - Arbiter answer mode: `AllowBeepFallback=false`, Edge not cancelled at deadline.

@@ -69,6 +69,7 @@ public sealed class AppServices
     {
         try { await Gemini.EnsureModelAsync(); } catch { /* */ }
         try { await Tts.WarmAsync(CancellationToken.None); } catch { /* */ }
+        try { await Agent.StreamTts.PrimeFillerAsync(CancellationToken.None); } catch { /* */ }
         // Wake still uses Vosk small; follow-up STT uses GigaAM
         if (Config.WakeWordEnabled)
         {

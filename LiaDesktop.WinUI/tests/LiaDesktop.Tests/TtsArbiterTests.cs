@@ -293,7 +293,45 @@ public class TtsArbiterTests
         var r = await Build(edge, backup, null, opts).RunAsync("late");
         Assert.Equal("edge-ws", r.Engine);
         Assert.True(File.Exists(r.Path));
-        Assert.Contains("LateEdgePlayable", r.PhaseLog);
+        Assert.True(
+            r.PhaseLog.Contains("LateEdgePlayable", StringComparison.Ordinal)
+            || r.PhaseLog.Contains("LateEdgeDuring", StringComparison.Ordinal)
+            || r.PhaseLog.Contains("LateEdgeBefore", StringComparison.Ordinal),
+            r.PhaseLog);
+    }
+
+    [Fact]
+    public async Task AnswerMode_lateEdge_beats_slow_backup_wait()
+    {
+        // Production-like: long backup window must not block a late-but-ready Edge file.
+        var opts = new TtsArbiterOptions
+        {
+            EdgePlayableDeadlineMs = 80,
+            EdgeAbandonMs = 2000,
+            BackupDeferMs = 50,
+            BackupAbandonMs = 2000,
+            StaAbandonMs = 2000,
+            OverallBudgetMs = 2500,
+            AllowBeepFallback = false,
+            CancelEdgeOnDeadline = false,
+        };
+        var edge = new FakeEngine("edge-ws", async (_, _) =>
+        {
+            await Task.Delay(200);
+            return WritePlayable("late-edge-fast");
+        });
+        var backup = new FakeEngine("sapi", async (_, _) =>
+        {
+            await Task.Delay(5000); // would blow the budget if we waited on it
+            return WritePlayable("backup-late");
+        });
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var r = await Build(edge, backup, null, opts).RunAsync("late-vs-backup");
+        sw.Stop();
+        Assert.Equal("edge-ws", r.Engine);
+        Assert.True(File.Exists(r.Path));
+        Assert.True(sw.ElapsedMilliseconds < 800, $"took {sw.ElapsedMilliseconds}ms — should take late Edge promptly");
+        Assert.Contains("LateEdgeDuringBackup", r.PhaseLog);
     }
 
     [Fact]

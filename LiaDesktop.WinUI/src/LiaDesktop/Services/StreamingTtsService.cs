@@ -12,7 +12,9 @@ namespace LiaDesktop.Services;
 public sealed class StreamingTtsService
 {
     public const int FillerDeadlineMs = 1000;
-    public const int AnswerBudgetMs = 4500;
+    /// <summary>Hard ceiling for answer audio start from speech_end (gate: answer_played ≤5000).</summary>
+    public const int AnswerPlayDeadlineMs = 4800;
+    public const int AnswerBudgetMs = 4000;
 
     readonly EdgeTts _tts;
     readonly BargeInService _barge;
@@ -230,10 +232,12 @@ public sealed class StreamingTtsService
             if (firstByteAt == null) firstByteAt = elapsedMs();
         }
 
-        var answerTask = _tts.SpeakAnswerToFileAsync(text, ct, OnFirst, AnswerBudgetMs);
+        int BudgetLeft() => Math.Max(800, AnswerPlayDeadlineMs - elapsedMs());
+
+        var speakStart = elapsedMs();
+        var answerTask = _tts.SpeakAnswerToFileAsync(text, ct, OnFirst, BudgetLeft());
 
         // Wait until answer ready or filler deadline (from speak start ≈ text_ready).
-        var speakStart = elapsedMs();
         var deadlineAt = speakStart + FillerDeadlineMs;
         while (!answerTask.IsCompleted && elapsedMs() < deadlineAt && !ct.IsCancellationRequested)
             await Task.WhenAny(answerTask, Task.Delay(40, CancellationToken.None));
@@ -244,52 +248,74 @@ public sealed class StreamingTtsService
             try { answerPath = await answerTask; } catch { answerPath = null; }
         }
 
-        var answerReady = !string.IsNullOrEmpty(answerPath) && File.Exists(answerPath)
-                          && TtsAudioGate.TryValidate(answerPath, out _, out _, out _);
+        var answerReady = IsPlayableAnswer(answerPath);
 
         if (!answerReady)
         {
             LastTtsFiller = 1;
             _log.Info($"tts_pipeline: answer late — play filler «{AgentService.TtsFillerPhrase}»");
-            var fillerPath = await EnsureFillerWavAsync(ct);
-            // First audible for the turn = filler (latency gate).
+            // Never synth here — mid-answer Edge/SAPI contention delayed the real reply on CI.
+            // Cache (primed at warm) or instant tone stand-in only.
+            var fillerPath = await EnsureFillerWavAsync(ct, allowSynth: false);
             var fillerAt = elapsedMs();
             firstByteAt ??= fillerAt;
             MarkFirstAudioIfNeeded(fillerAt, elapsedMs);
             SpeakFile?.Invoke(fillerPath);
             LastPlaybackStartMs = elapsedMs();
             try { App.Services.Turn.MarkPlaybackStart(); } catch { /* */ }
+
             using (var mouthCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 var mouthTask = DriveMouthAsync(AgentService.TtsFillerPhrase, mouthCts.Token);
-                try { await _barge.PlayFileAsync(fillerPath, AgentService.TtsFillerPhrase, ct); }
+                var playTask = _barge.PlayFileAsync(fillerPath, AgentService.TtsFillerPhrase, ct);
+                try
+                {
+                    // Cut filler short the moment the real answer WAV is ready.
+                    while (!ct.IsCancellationRequested)
+                    {
+                        if (answerTask.IsCompleted)
+                        {
+                            try { answerPath = await answerTask; } catch { answerPath = null; }
+                            answerReady = IsPlayableAnswer(answerPath);
+                            if (answerReady)
+                            {
+                                _log.Info("tts_pipeline: answer ready during filler — cut filler");
+                                _barge.AbortPlayback();
+                                break;
+                            }
+                            break; // completed with nothing playable
+                        }
+                        if (playTask.IsCompleted) break;
+                        await Task.WhenAny(answerTask, playTask, Task.Delay(40, CancellationToken.None));
+                    }
+                }
                 finally
                 {
                     mouthCts.Cancel();
                     try { await mouthTask; } catch { /* */ }
+                    try { await playTask; } catch { /* */ }
                 }
             }
 
-            // Keep waiting / retry for the real answer.
-            if (!answerTask.IsCompleted)
-            {
-                var remain = Math.Max(200, AnswerBudgetMs - (elapsedMs() - speakStart));
-                await Task.WhenAny(answerTask, Task.Delay(remain, CancellationToken.None));
-            }
-            try { answerPath = answerTask.IsCompleted ? await answerTask : null; }
-            catch { answerPath = null; }
-            answerReady = !string.IsNullOrEmpty(answerPath) && File.Exists(answerPath)
-                          && TtsAudioGate.TryValidate(answerPath, out _, out _, out _);
             if (!answerReady)
+            {
+                if (!answerTask.IsCompleted)
+                {
+                    await Task.WhenAny(answerTask, Task.Delay(BudgetLeft(), CancellationToken.None));
+                }
+                try { answerPath = answerTask.IsCompleted ? await answerTask : null; }
+                catch { answerPath = null; }
+                answerReady = IsPlayableAnswer(answerPath);
+            }
+            if (!answerReady && BudgetLeft() > 900)
             {
                 _log.Info("tts_pipeline: answer still missing — fresh Edge/SAPI retry");
                 try
                 {
-                    answerPath = await _tts.SpeakAnswerToFileAsync(text, ct, OnFirst, budgetMs: 3500);
+                    answerPath = await _tts.SpeakAnswerToFileAsync(text, ct, OnFirst, BudgetLeft());
                 }
                 catch { answerPath = null; }
-                answerReady = !string.IsNullOrEmpty(answerPath) && File.Exists(answerPath)
-                              && TtsAudioGate.TryValidate(answerPath, out _, out _, out _);
+                answerReady = IsPlayableAnswer(answerPath);
             }
         }
 
@@ -344,6 +370,10 @@ public sealed class StreamingTtsService
         return (idx, text, answerPath, firstByteAt ?? elapsedMs());
     }
 
+    static bool IsPlayableAnswer(string? path) =>
+        !string.IsNullOrEmpty(path) && File.Exists(path)
+        && TtsAudioGate.TryValidate(path, out _, out _, out _);
+
     void MarkFirstAudioIfNeeded(int atMs, Func<int> elapsedMs)
     {
         if (LastFirstAudioByteMs >= 0) return;
@@ -359,7 +389,11 @@ public sealed class StreamingTtsService
         var connectFromSpeech = _tts.LastConnectMs >= 0
             ? textReady + _tts.LastConnectMs
             : textReady;
-        if (_tts.LastFirstByteMs >= 0)
+        // Filler (or already-marked first audio) wins over late Edge first-byte bookkeeping —
+        // speech_end_to_first_audio must reflect what the user actually heard first.
+        if (LastFirstAudioByteMs >= 0)
+            firstFromSpeech = LastFirstAudioByteMs;
+        else if (LastTtsFiller == 0 && _tts.LastFirstByteMs >= 0)
             firstFromSpeech = textReady + _tts.LastFirstByteMs;
         LastTtsConnectMs = connectFromSpeech;
         try
@@ -396,7 +430,21 @@ public sealed class StreamingTtsService
         return (idx, text, path, firstByteAt ?? elapsedMs());
     }
 
-    async Task<string> EnsureFillerWavAsync(CancellationToken ct)
+    /// <summary>Pre-synth «Секунду…» at warm so a late answer never blocks on filler TTS.</summary>
+    public async Task PrimeFillerAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            var path = await EnsureFillerWavAsync(ct, allowSynth: true);
+            _log.Info($"tts filler primed path={path}");
+        }
+        catch (Exception ex)
+        {
+            _log.Info("tts filler prime: " + ex.Message);
+        }
+    }
+
+    async Task<string> EnsureFillerWavAsync(CancellationToken ct, bool allowSynth = true)
     {
         lock (FillerGate)
         {
@@ -406,22 +454,23 @@ public sealed class StreamingTtsService
                 return _cachedFillerWav;
         }
         string? path = null;
-        try
+        if (allowSynth)
         {
-            path = await _tts.SpeakAnswerToFileAsync(AgentService.TtsFillerPhrase, ct, budgetMs: 2500);
+            try
+            {
+                // SpeakToFile (beep OK) — filler is not the answer; keep Edge free of answer-mode budget.
+                path = await _tts.SpeakToFileAsync(AgentService.TtsFillerPhrase, ct);
+            }
+            catch { /* */ }
         }
-        catch { /* */ }
         if (string.IsNullOrEmpty(path) || !File.Exists(path)
             || !TtsAudioGate.TryValidate(path, out _, out _, out _))
         {
-            try { path = await _tts.SpeakToFileAsync(AgentService.TtsFillerPhrase, ct); }
-            catch { path = null; }
-        }
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
-        {
             path = Path.Combine(Path.GetTempPath(), "lia-tts-filler-sec.wav");
             TtsFallbackWav.WriteSineWav(path, seconds: 0.45, hz: 480);
-            _log.Info("tts filler: using tone stand-in (synth unavailable)");
+            _log.Info(allowSynth
+                ? "tts filler: using tone stand-in (synth unavailable)"
+                : "tts filler: instant tone (no mid-answer synth)");
         }
         lock (FillerGate) _cachedFillerWav = path;
         return path!;
