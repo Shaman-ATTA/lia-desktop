@@ -97,7 +97,9 @@ public sealed class AgentService
     {
         _cts?.Cancel();
         _streamTts.Cancel();
-        _tts.Stop();
+        // Soft-stop warm WS under the gate so we don't dispose a socket WarmAsync is still
+        // handing off (Abort-during-Warm left half-open sockets / wedged _wsGate on CI).
+        try { _tts.Stop(); } catch { /* */ }
         _barge.AbortPlayback();
         _activeReply = null;
         _log.Info("Остановлено.");

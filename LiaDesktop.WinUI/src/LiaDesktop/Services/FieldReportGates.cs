@@ -105,15 +105,15 @@ public static partial class SelfTestRunner
                 s.Turn.MarkSpeechEnd();
                 s.Turn.MarkSttDone(phrase, "fixture");
 
+                // Abort first (Stop kills warm WS), then re-warm so Speak gets a live socket.
+                s.Agent.Abort();
+                s.Agent.Memory.Clear();
                 try
                 {
                     using var warmCts = new CancellationTokenSource(2000);
                     await s.Tts.WarmAsync(warmCts.Token);
                 }
                 catch { /* */ }
-
-                s.Agent.Abort();
-                s.Agent.Memory.Clear();
                 await s.Agent.RunAsync(phrase);
 
                 // Gate metric: speech_end → first audio (includes empty-reply retry/fallback)
