@@ -24,6 +24,8 @@ public sealed class StreamingTtsService
 
     CancellationTokenSource? _pipeCts;
     CancellationTokenSource? _holdingCts;
+    /// <summary>When true, SpeakAsync may keep first-audio marks stamped by the holding filler.</summary>
+    bool _holdingTurnActive;
     readonly object _gate = new();
     readonly List<int> _playedOrder = [];
     static string? _cachedFillerWav;
@@ -77,6 +79,7 @@ public sealed class StreamingTtsService
     public void BeginTurn(long originTimestamp)
     {
         try { _holdingCts?.Cancel(); } catch { /* */ }
+        _holdingTurnActive = true;
         TurnOriginTimestamp = originTimestamp;
         lock (_gate) _playedOrder.Clear();
         LastTextReadyMs = LastTtsConnectMs = LastFirstAudioByteMs = LastPlaybackStartMs = LastFullSynthMs = -1;
@@ -135,15 +138,16 @@ public sealed class StreamingTtsService
 
     public async Task SpeakAsync(string reply, CancellationToken external)
     {
-        // Cut holding filler; preserve first-audio / filler marks already stamped from speech_end.
+        // Cut holding filler; only preserve first-audio marks from THIS turn's holding watchdog.
         try { _holdingCts?.Cancel(); } catch { /* */ }
         _barge.AbortPlayback();
         try { _pipeCts?.Cancel(); } catch { /* */ }
 
-        var priorFirst = LastFirstAudioByteMs;
-        var priorPlay = LastPlaybackStartMs;
-        var priorFiller = LastTtsFiller;
-        var priorLips = LastLipSyncTicks;
+        var preserveHolding = _holdingTurnActive && LastTtsFiller > 0 && LastFirstAudioByteMs >= 0;
+        var priorFirst = preserveHolding ? LastFirstAudioByteMs : -1;
+        var priorPlay = preserveHolding ? LastPlaybackStartMs : -1;
+        var priorFiller = preserveHolding ? LastTtsFiller : 0;
+        _holdingTurnActive = false;
 
         var pipeCts = CancellationTokenSource.CreateLinkedTokenSource(external);
         _pipeCts = pipeCts;
@@ -153,10 +157,11 @@ public sealed class StreamingTtsService
         LastAnswerPlayed = 0;
         LastAnswerPlayedMs = -1;
         LastLipSyncTicks = 0;
-        // Do not wipe holding-filler first-audio marks — speech_end_to_first_audio gate.
         LastFirstAudioByteMs = priorFirst;
         LastPlaybackStartMs = priorPlay;
         LastTtsFiller = priorFiller;
+        if (!preserveHolding)
+            try { _tts.LastPathChosen = "none"; } catch { /* */ }
 
         var origin = TurnOriginTimestamp > 0 ? TurnOriginTimestamp : Stopwatch.GetTimestamp();
         int ElapsedMs() => (int)Stopwatch.GetElapsedTime(origin).TotalMilliseconds;
@@ -164,7 +169,6 @@ public sealed class StreamingTtsService
         LastTextReadyMs = ElapsedMs();
         _log.Info($"t_text_ready={LastTextReadyMs}ms tts_filler={LastTtsFiller}");
         try { App.Services.Turn.MarkTextReady(); } catch { /* */ }
-        _ = priorLips;
 
         var hasRealAnswer = !string.IsNullOrWhiteSpace(reply)
             && !string.Equals(reply.Trim(), AgentService.EmptyReplyFallbackPhrase, StringComparison.Ordinal);
@@ -436,6 +440,17 @@ public sealed class StreamingTtsService
                 try { App.Services.Turn.MarkPlaybackStart(); } catch { /* */ }
             }
             _log.Info($"tts_play_answer engine={_tts.LastPathChosen} text={Truncate(text, 60)}");
+            // Stamp before PlayFile so barge_queue_cancel sees order if cancelled mid-play.
+            LastAnswerPlayed = 1;
+            LastAnswerPlayedMs = answerAt;
+            lock (_gate)
+            {
+                if (!_playedOrder.Contains(idx))
+                    _playedOrder.Add(idx);
+            }
+            _log.Info(
+                $"answer_played=1 at={answerAt}ms after_text={answerAt - Math.Max(0, LastTextReadyMs)}ms " +
+                $"tts_filler={LastTtsFiller} engine={_tts.LastPathChosen}");
             using (var mouthCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 var mouthTask = DriveMouthAsync(text, mouthCts.Token);
@@ -446,11 +461,6 @@ public sealed class StreamingTtsService
                     try { await mouthTask; } catch { /* */ }
                 }
             }
-            LastAnswerPlayed = 1;
-            LastAnswerPlayedMs = answerAt;
-            _log.Info(
-                $"answer_played=1 at={answerAt}ms after_text={answerAt - Math.Max(0, LastTextReadyMs)}ms " +
-                $"tts_filler={LastTtsFiller} engine={_tts.LastPathChosen}");
         }
         else
         {
