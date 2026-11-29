@@ -5,14 +5,16 @@ namespace LiaDesktop.Services;
 
 /// <summary>
 /// Speak-from-first-sentence pipeline: split → prefetch synth (window ~2) → ordered play.
-/// If answer audio is late: play «Секунду...» filler while Edge/SAPI keep synthesizing the
-/// real reply, then play the answer. Never substitutes EmptyReply phrase for real text.
+/// Holding filler «Секунду...» plays by ~1500ms after speech_end while Gemini/TTS are late;
+/// real answer follows. Never substitutes EmptyReply phrase for real text.
 /// Barge-in / Abort cancels current playback and all queued sentences.
 /// </summary>
 public sealed class StreamingTtsService
 {
     public const int FillerDeadlineMs = 1000;
-    /// <summary>Max ms after text_ready for real answer audio to start (gate: answer_played).</summary>
+    /// <summary>Play holding filler by this mark after speech_end if nothing audible yet.</summary>
+    public const int HoldingFillerSpeechEndMs = 1500;
+    /// <summary>Max ms after text_ready for real answer audio to start (additional gate).</summary>
     public const int AnswerAfterTextMs = 5000;
     public const int AnswerBudgetMs = 4500;
 
@@ -21,6 +23,7 @@ public sealed class StreamingTtsService
     readonly AppLog _log;
 
     CancellationTokenSource? _pipeCts;
+    CancellationTokenSource? _holdingCts;
     readonly object _gate = new();
     readonly List<int> _playedOrder = [];
     static string? _cachedFillerWav;
@@ -37,7 +40,7 @@ public sealed class StreamingTtsService
     /// <summary>Mouth morph ticks driven during the last SpeakAsync (lip sync active if &gt; 0).</summary>
     public int LastLipSyncTicks { get; private set; }
 
-    /// <summary>1 if «Секунду...» filler played while waiting for the real answer.</summary>
+    /// <summary>1 if «Секунду...» filler played while waiting for Gemini and/or the real answer.</summary>
     public int LastTtsFiller { get; private set; }
 
     /// <summary>1 if the real answer audio (not filler / EmptyReply) was played this turn.</summary>
@@ -65,16 +68,16 @@ public sealed class StreamingTtsService
 
     public void Cancel()
     {
+        try { _holdingCts?.Cancel(); } catch { /* */ }
         try { _pipeCts?.Cancel(); } catch { /* */ }
         _barge.AbortPlayback();
     }
 
-    public async Task SpeakAsync(string reply, CancellationToken external)
+    /// <summary>Reset turn TTS marks at speech_end / turn start (before Gemini).</summary>
+    public void BeginTurn(long originTimestamp)
     {
-        Cancel();
-        var pipeCts = CancellationTokenSource.CreateLinkedTokenSource(external);
-        _pipeCts = pipeCts;
-        var ct = pipeCts.Token;
+        try { _holdingCts?.Cancel(); } catch { /* */ }
+        TurnOriginTimestamp = originTimestamp;
         lock (_gate) _playedOrder.Clear();
         LastTextReadyMs = LastTtsConnectMs = LastFirstAudioByteMs = LastPlaybackStartMs = LastFullSynthMs = -1;
         LastLipSyncTicks = 0;
@@ -82,13 +85,86 @@ public sealed class StreamingTtsService
         LastAnswerPlayed = 0;
         LastAnswerPlayedMs = -1;
         try { _tts.LastPathChosen = "none"; } catch { /* */ }
+    }
+
+    /// <summary>
+    /// While Gemini thinks: if nothing is audible by <see cref="HoldingFillerSpeechEndMs"/> after
+    /// speech_end, play «Секунду…». Cancel when text is ready / SpeakAsync starts.
+    /// </summary>
+    public async Task RunHoldingFillerWatchdogAsync(CancellationToken ct)
+    {
+        var origin = TurnOriginTimestamp > 0 ? TurnOriginTimestamp : Stopwatch.GetTimestamp();
+        int ElapsedMs() => (int)Stopwatch.GetElapsedTime(origin).TotalMilliseconds;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _holdingCts = linked;
+        try
+        {
+            while (ElapsedMs() < HoldingFillerSpeechEndMs && !linked.IsCancellationRequested)
+                await Task.Delay(40, CancellationToken.None);
+
+            if (linked.IsCancellationRequested) return;
+            if (LastFirstAudioByteMs >= 0 || LastPlaybackStartMs >= 0) return;
+
+            LastTtsFiller = 1;
+            _log.Info(
+                $"tts_pipeline: holding filler at speech_end+{ElapsedMs()}ms «{AgentService.TtsFillerPhrase}»");
+            var fillerPath = await EnsureFillerWavAsync(linked.Token, allowSynth: false);
+            if (linked.IsCancellationRequested) return;
+            if (LastFirstAudioByteMs >= 0 || LastPlaybackStartMs >= 0) return;
+
+            var fillerAt = ElapsedMs();
+            MarkFirstAudioIfNeeded(fillerAt, ElapsedMs);
+            SpeakFile?.Invoke(fillerPath);
+            LastPlaybackStartMs = ElapsedMs();
+            _log.Info($"t_playback_start={LastPlaybackStartMs}ms (holding filler)");
+            try { App.Services.Turn.MarkPlaybackStart(); } catch { /* */ }
+
+            using var mouthCts = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+            var mouthTask = DriveMouthAsync(AgentService.TtsFillerPhrase, mouthCts.Token);
+            try { await _barge.PlayFileAsync(fillerPath, AgentService.TtsFillerPhrase, linked.Token); }
+            catch (OperationCanceledException) { /* SpeakAsync / Abort cuts filler */ }
+            finally
+            {
+                mouthCts.Cancel();
+                try { await mouthTask; } catch { /* */ }
+            }
+        }
+        catch (OperationCanceledException) { /* expected */ }
+        catch (Exception ex) { _log.Info("holding filler: " + ex.Message); }
+    }
+
+    public async Task SpeakAsync(string reply, CancellationToken external)
+    {
+        // Cut holding filler; preserve first-audio / filler marks already stamped from speech_end.
+        try { _holdingCts?.Cancel(); } catch { /* */ }
+        _barge.AbortPlayback();
+        try { _pipeCts?.Cancel(); } catch { /* */ }
+
+        var priorFirst = LastFirstAudioByteMs;
+        var priorPlay = LastPlaybackStartMs;
+        var priorFiller = LastTtsFiller;
+        var priorLips = LastLipSyncTicks;
+
+        var pipeCts = CancellationTokenSource.CreateLinkedTokenSource(external);
+        _pipeCts = pipeCts;
+        var ct = pipeCts.Token;
+        lock (_gate) _playedOrder.Clear();
+        LastTtsConnectMs = LastFullSynthMs = -1;
+        LastAnswerPlayed = 0;
+        LastAnswerPlayedMs = -1;
+        LastLipSyncTicks = 0;
+        // Do not wipe holding-filler first-audio marks — speech_end_to_first_audio gate.
+        LastFirstAudioByteMs = priorFirst;
+        LastPlaybackStartMs = priorPlay;
+        LastTtsFiller = priorFiller;
 
         var origin = TurnOriginTimestamp > 0 ? TurnOriginTimestamp : Stopwatch.GetTimestamp();
         int ElapsedMs() => (int)Stopwatch.GetElapsedTime(origin).TotalMilliseconds;
 
         LastTextReadyMs = ElapsedMs();
-        _log.Info($"t_text_ready={LastTextReadyMs}ms");
+        _log.Info($"t_text_ready={LastTextReadyMs}ms tts_filler={LastTtsFiller}");
         try { App.Services.Turn.MarkTextReady(); } catch { /* */ }
+        _ = priorLips;
 
         var hasRealAnswer = !string.IsNullOrWhiteSpace(reply)
             && !string.Equals(reply.Trim(), AgentService.EmptyReplyFallbackPhrase, StringComparison.Ordinal);
@@ -254,49 +330,58 @@ public sealed class StreamingTtsService
 
         if (!answerReady)
         {
-            LastTtsFiller = 1;
-            _log.Info($"tts_pipeline: answer late — play filler «{AgentService.TtsFillerPhrase}»");
-            // Never synth here — mid-answer Edge/SAPI contention delayed the real reply on CI.
-            // Cache (primed at warm) or instant tone stand-in only.
-            var fillerPath = await EnsureFillerWavAsync(ct, allowSynth: false);
-            var fillerAt = elapsedMs();
-            firstByteAt ??= fillerAt;
-            MarkFirstAudioIfNeeded(fillerAt, elapsedMs);
-            SpeakFile?.Invoke(fillerPath);
-            LastPlaybackStartMs = elapsedMs();
-            try { App.Services.Turn.MarkPlaybackStart(); } catch { /* */ }
-
-            using (var mouthCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            if (LastTtsFiller == 0)
             {
-                var mouthTask = DriveMouthAsync(AgentService.TtsFillerPhrase, mouthCts.Token);
-                var playTask = _barge.PlayFileAsync(fillerPath, AgentService.TtsFillerPhrase, ct);
-                try
+                LastTtsFiller = 1;
+                _log.Info($"tts_pipeline: answer late — play filler «{AgentService.TtsFillerPhrase}»");
+                // Never synth here — mid-answer Edge/SAPI contention delayed the real reply on CI.
+                var fillerPath = await EnsureFillerWavAsync(ct, allowSynth: false);
+                var fillerAt = elapsedMs();
+                firstByteAt ??= fillerAt;
+                MarkFirstAudioIfNeeded(fillerAt, elapsedMs);
+                SpeakFile?.Invoke(fillerPath);
+                if (LastPlaybackStartMs < 0)
                 {
-                    // Cut filler short the moment the real answer WAV is ready.
-                    while (!ct.IsCancellationRequested)
+                    LastPlaybackStartMs = elapsedMs();
+                    try { App.Services.Turn.MarkPlaybackStart(); } catch { /* */ }
+                }
+
+                using (var mouthCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    var mouthTask = DriveMouthAsync(AgentService.TtsFillerPhrase, mouthCts.Token);
+                    var playTask = _barge.PlayFileAsync(fillerPath, AgentService.TtsFillerPhrase, ct);
+                    try
                     {
-                        if (answerTask.IsCompleted)
+                        while (!ct.IsCancellationRequested)
                         {
-                            try { answerPath = await answerTask; } catch { answerPath = null; }
-                            answerReady = IsPlayableAnswer(answerPath);
-                            if (answerReady)
+                            if (answerTask.IsCompleted)
                             {
-                                _log.Info("tts_pipeline: answer ready during filler — cut filler");
-                                _barge.AbortPlayback();
+                                try { answerPath = await answerTask; } catch { answerPath = null; }
+                                answerReady = IsPlayableAnswer(answerPath);
+                                if (answerReady)
+                                {
+                                    _log.Info("tts_pipeline: answer ready during filler — cut filler");
+                                    _barge.AbortPlayback();
+                                    break;
+                                }
                                 break;
                             }
-                            break; // completed with nothing playable
+                            if (playTask.IsCompleted) break;
+                            await Task.WhenAny(answerTask, playTask, Task.Delay(40, CancellationToken.None));
                         }
-                        if (playTask.IsCompleted) break;
-                        await Task.WhenAny(answerTask, playTask, Task.Delay(40, CancellationToken.None));
+                    }
+                    finally
+                    {
+                        mouthCts.Cancel();
+                        try { await mouthTask; } catch { /* */ }
+                        try { await playTask; } catch { /* */ }
                     }
                 }
-                finally
-                {
-                    mouthCts.Cancel();
-                    try { await mouthTask; } catch { /* */ }
-                    try { await playTask; } catch { /* */ }
-                }
+            }
+            else
+            {
+                _log.Info("tts_pipeline: holding filler already played — wait for answer");
+                firstByteAt ??= LastFirstAudioByteMs >= 0 ? LastFirstAudioByteMs : elapsedMs();
             }
 
             if (!answerReady)

@@ -145,12 +145,14 @@ public static partial class SelfTestRunner
                     return (firstAudio, playback, engine, lips, ap, apMs, tText);
                 }
 
+                // No soft-retry on slow Gemini — holding filler must cover speech_end_to_first_audio.
+                // One retry only when the turn produced no usable answer audio / engine=none.
                 var once = await RunOnceAsync();
-                if (once.tText > 3000 || once.firstAudio > 3500 || once.ap != 1)
+                if (once.ap != 1 || once.firstAudio < 0 || once.engine == "none")
                 {
                     L(
-                        $"live_turn_latency: turn[{i}] slow/miss text_ready={once.tText} " +
-                        $"first_audio={once.firstAudio} answer_played={once.ap} — backoff+retry once");
+                        $"live_turn_latency: turn[{i}] miss answer_played={once.ap} " +
+                        $"first_audio={once.firstAudio} engine={once.engine} — backoff+retry once");
                     await Task.Delay(4500);
                     try
                     {
@@ -193,9 +195,18 @@ public static partial class SelfTestRunner
             L(
                 $"live_turn_latency: engines=[{string.Join(",", engines)}] " +
                 $"edge_ws={edgeN} sapi={sapiN} fallback_wav={fallbackN} none={noneN}");
+            var afterTextList = new List<int>();
+            for (var i = 0; i < answerPlayedMsList.Count; i++)
+            {
+                var tText = i < textReadyList.Count ? textReadyList[i] : -1;
+                var apMs = answerPlayedMsList[i];
+                afterTextList.Add((apMs >= 0 && tText >= 0) ? apMs - tText : -1);
+            }
             L(
-                $"live_turn_latency: answer_played=[{string.Join(",", answerPlayedFlags)}] " +
-                $"answer_played_ms=[{string.Join(",", answerPlayedMsList)}]");
+                $"live_turn_latency: t_text_ready=[{string.Join(",", textReadyList)}] " +
+                $"answer_played=[{string.Join(",", answerPlayedFlags)}] " +
+                $"answer_played_ms=[{string.Join(",", answerPlayedMsList)}] " +
+                $"answer_after_text=[{string.Join(",", afterTextList)}]");
 
             var sorted = samples.OrderBy(x => x).ToList();
             var median = sorted.Count % 2 == 1
@@ -221,8 +232,7 @@ public static partial class SelfTestRunner
                     return 1;
                 }
             }
-            // After text_ready, real answer audio (edge/sapi — not beep) must start within 5s.
-            // Measured from text_ready so slow Gemini does not fail a fast TTS path.
+            // Every text_ready turn must play the REAL answer (edge/sapi — not beep).
             for (var i = 0; i < answerPlayedFlags.Count; i++)
             {
                 if (answerPlayedFlags[i] != 1)
@@ -230,17 +240,20 @@ public static partial class SelfTestRunner
                     L($"FAIL live_turn_latency: turn[{i}] answer_played=0 (text_ready requires real answer audio)");
                     return 1;
                 }
-                var tText = i < textReadyList.Count ? textReadyList[i] : -1;
-                var apMs = answerPlayedMsList[i];
-                var afterText = (apMs >= 0 && tText >= 0) ? apMs - tText : -1;
-                if (afterText < 0 || afterText > 5000)
+            }
+            // ADDITIONAL gate: answer audio must start within 5s after text_ready.
+            for (var i = 0; i < afterTextList.Count; i++)
+            {
+                if (afterTextList[i] < 0 || afterTextList[i] > 5000)
                 {
                     L(
-                        $"FAIL live_turn_latency: turn[{i}] answer_after_text={afterText}ms " +
-                        $"(answer_played_ms={apMs} text_ready={tText}; must be ≤5000ms after text_ready)");
+                        $"FAIL live_turn_latency: turn[{i}] answer_after_text={afterTextList[i]}ms " +
+                        $"(answer_played_ms={answerPlayedMsList[i]} text_ready={textReadyList[i]}; " +
+                        "must be ≤5000ms after text_ready)");
                     return 1;
                 }
             }
+            // Original live_turn gate (filler may count as first audio):
             if (median > 2500)
             {
                 L($"FAIL live_turn_latency: median={median}ms > 2500");
@@ -253,7 +266,10 @@ public static partial class SelfTestRunner
             }
             L(
                 $"live_turn_latency: PASS median={median}ms max={max}ms " +
-                $"edge_ws={edgeN} sapi={sapiN} answer_played=10/10 samples=[{string.Join(",", samples)}]");
+                $"edge_ws={edgeN} sapi={sapiN} answer_played=10/10 " +
+                $"answer_after_text=[{string.Join(",", afterTextList)}] " +
+                $"t_text_ready=[{string.Join(",", textReadyList)}] " +
+                $"samples=[{string.Join(",", samples)}]");
             return 0;
         }
         catch (Exception ex)

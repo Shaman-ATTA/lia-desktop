@@ -168,17 +168,20 @@ public sealed class AgentService
         _log.Info($"→ {userText}");
         try { _ltm.AutoCaptureFromUser(userText); } catch { /* */ }
         // Prefer speech-end origin when follow-up STT already marked it; else turn start.
+        long originTs;
         try
         {
             var turn = App.Services.Turn;
             if (turn.SpeechEndTs == null)
                 turn.Reset("text_turn");
-            _streamTts.TurnOriginTimestamp = turn.OriginTimestamp;
+            originTs = turn.OriginTimestamp;
         }
         catch
         {
-            _streamTts.TurnOriginTimestamp = Stopwatch.GetTimestamp();
+            originTs = Stopwatch.GetTimestamp();
         }
+        _streamTts.BeginTurn(originTs);
+
         // Warm Edge while Gemini thinks — do NOT link to abort ct (Abort mid-Warm
         // left _wsGate / half-open sockets and killed the next Speak on CI).
         _ = Task.Run(async () =>
@@ -190,6 +193,10 @@ public sealed class AgentService
             }
             catch { /* best-effort */ }
         });
+
+        // Holding «Секунду…» by ~1500ms after speech_end if Gemini/TTS still silent.
+        using var holdCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var holdTask = _streamTts.RunHoldingFillerWatchdogAsync(holdCts.Token);
 
         try
         {
@@ -223,6 +230,8 @@ public sealed class AgentService
                     "— retry produced text");
             }
 
+            // Stop holding watchdog; SpeakAsync cuts filler audio and plays the real answer.
+            try { holdCts.Cancel(); } catch { /* */ }
             // text_ready after retry/fallback so e2e includes empty-reply recovery
             try { App.Services.Turn.MarkTextReady(); } catch { /* */ }
             if (ct.IsCancellationRequested) return;
@@ -248,6 +257,11 @@ public sealed class AgentService
             var c = GeminiModels.Classify(ex);
             _log.Error(c.UserMessage, c.Detail);
             Narrate?.Invoke(c.UserMessage);
+        }
+        finally
+        {
+            try { holdCts.Cancel(); } catch { /* */ }
+            try { await holdTask; } catch { /* */ }
         }
     }
 
