@@ -22,5 +22,6 @@
     <Compile Include="..\..\src\LiaDesktop\Services\WakeText.cs" Link="WakeText.cs" />
     <Compile Include="..\..\src\LiaDesktop\Services\AppVersion.cs" Link="AppVersion.cs" />
     <Compile Include="..\..\src\LiaDesktop\Services\UpdateLogic.cs" Link="UpdateLogic.cs" />
+    <Compile Include="..\..\src\LiaDesktop\Services\TtsArbiter.cs" Link="TtsArbiter.cs" />
   </ItemGroup>
 </Project>

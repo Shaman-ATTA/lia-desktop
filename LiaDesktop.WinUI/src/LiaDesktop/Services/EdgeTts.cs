@@ -130,233 +130,111 @@ public sealed class EdgeTts
 
         LastConnectMs = LastFirstByteMs = -1;
         LastPathChosen = "none";
-        Exception? last = null;
-        var sw = System.Diagnostics.Stopwatch.StartNew();
 
-        // Parallel SAPI backup (WinRT-only, serialized). Defer briefly so fast Edge stays the
-        // normal played voice; never cancel mid-synth; discard file if Edge wins by deadline.
-        var edgeGotFirstByte = 0;
-        void NoteEdgeFirst(long n)
-        {
-            Interlocked.Exchange(ref edgeGotFirstByte, 1);
-            try { onFirstAudioByte?.Invoke(n); } catch { /* */ }
-        }
-
-        void DiscardSapiBackup(Task<(string? Path, int ReadyMs)>? task)
-        {
-            if (task == null) return;
-            _ = task.ContinueWith(t =>
+        // Single-owner state machine: Edge primary → WinRT backup → STA → pre-rendered WAV.
+        // Never returns without a playable file (fallback-wav last resort ⇒ engine≠none).
+        ITtsSynthEngine edgeEngine = DisableWebSocket
+            ? new NullEngine("edge-ws")
+            : new DelegateEngine("edge-ws", (t, token) => SpeakEdgeHedgedAsync(t, token, n =>
             {
-                try
+                try { onFirstAudioByte?.Invoke(n); } catch { /* */ }
+            }));
+        ITtsSynthEngine backupEngine = DisableSapi
+            ? new NullEngine("sapi")
+            : new DelegateEngine("sapi", async (t, _) =>
+            {
+                try { return await SpeakWinRtToWavAsync(t, CancellationToken.None, timeoutMs: 4500); }
+                catch (Exception ex)
                 {
-                    var (p, _) = t.Result;
-                    if (p != null) File.Delete(p);
+                    _log.Info("tts backup WinRT: " + OneLine(ex.Message));
+                    return null;
                 }
-                catch { /* */ }
-            }, TaskContinuationOptions.None);
-        }
-
-        Task<(string? Path, int ReadyMs)>? sapiBackupTask = null;
-        if (!DisableSapi)
-        {
-            var backupText = text;
-            sapiBackupTask = Task.Run(async () =>
+            });
+        ITtsSynthEngine? staEngine = DisableSapi
+            ? null
+            : new DelegateEngine("sapi", async (t, _) =>
             {
-                var readySw = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    // Defer past typical warm-Edge first byte (~50–150ms) so neural stays default
-                    // and we rarely take WinRtSynthGate on the happy path.
-                    await Task.Delay(550);
-                    if (Volatile.Read(ref edgeGotFirstByte) != 0)
-                        return ((string?)null, (int)readySw.ElapsedMilliseconds);
-
-                    // Timed WinRT (abandon-on-timeout releases gate when orphan completes).
-                    var wav = await SpeakWinRtToWavAsync(
-                        backupText, CancellationToken.None, timeoutMs: 4500);
-                    if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out _))
-                        return (wav, (int)readySw.ElapsedMilliseconds);
-                    try { if (wav != null) File.Delete(wav); } catch { /* */ }
+                    try { RotateSapiSta("arbiter-sta"); } catch { /* */ }
+                    return await ViaSapiStaOnlyAsync(t, CancellationToken.None);
                 }
                 catch (Exception ex)
                 {
-                    _log.Info("tts sapi-backup synth: " + OneLine(ex.Message));
+                    _log.Info("tts STA: " + OneLine(ex.Message));
+                    return null;
                 }
-                return ((string?)null, (int)readySw.ElapsedMilliseconds);
             });
-        }
 
-        // Race Edge vs play-deadline. SAPI may only PLAY when Edge has no *playable*
-        // first audio by the deadline — a partial first-byte callback that never yields a
-        // valid file must not block the backup (that was engine=none on CI).
-        using var edgeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Task<string?>? edgeTask = null;
-        if (!DisableWebSocket)
+        var arbiter = new TtsArbiter(
+            edgeEngine,
+            backupEngine,
+            staEngine,
+            fallbackWav: TtsFallbackWav.WriteBeepWav,
+            playable: new TtsAudioGatePlayable(),
+            options: new TtsArbiterOptions
+            {
+                EdgePlayableDeadlineMs = SapiPlayIfNoEdgeFirstByteMs,
+                EdgeAbandonMs = HedgeHardTimeoutMs,
+                BackupDeferMs = 550,
+                BackupAbandonMs = 4500,
+                StaAbandonMs = 6000,
+                OverallBudgetMs = 2800,
+            },
+            log: msg => _log.Info(msg));
+
+        TtsArbiterResult result;
+        try
         {
-            edgeTask = SpeakEdgeHedgedAsync(text, edgeCts.Token, NoteEdgeFirst);
-            try
-            {
-                while (Volatile.Read(ref edgeGotFirstByte) == 0
-                       && !edgeTask.IsCompleted
-                       && sw.ElapsedMilliseconds < SapiPlayIfNoEdgeFirstByteMs)
-                {
-                    var slice = Math.Max(
-                        20, SapiPlayIfNoEdgeFirstByteMs - (int)sw.ElapsedMilliseconds);
-                    await Task.WhenAny(edgeTask, Task.Delay(Math.Min(slice, 50)));
-                }
-            }
-            catch (Exception ex)
-            {
-                last = ex;
-                _log.Info("edge-tts hedged wait: " + OneLine(ex.Message));
-            }
+            result = await arbiter.RunAsync(text, ct);
         }
-
-        async Task<string?> AwaitEdgeAsync(string label)
+        catch (Exception ex)
         {
-            if (edgeTask == null) return null;
-            try { return await edgeTask; }
-            catch (Exception ex)
+            _log.Error("tts arbiter", OneLine(ex.Message));
+            AppLog.WriteCrash("tts-arbiter", ex);
+            result = new TtsArbiterResult
             {
-                last = ex;
-                _log.Info($"edge-tts hedged {label}: " + OneLine(ex.Message));
-                if (IsForbidden(ex))
-                    await TryAdjustClockSkewAsync(ct);
-                return null;
-            }
+                Path = TtsFallbackWav.WriteBeepWav(),
+                Engine = "fallback-wav",
+                ConnectMs = 0,
+                FirstByteMs = 0,
+                PhaseLog = "arbiter-exception",
+            };
         }
 
-        // 1) Edge first byte by deadline + valid file → PLAY neural (discard SAPI backup).
-        string? edgePlayable = null;
-        if (edgeTask != null
-            && Volatile.Read(ref edgeGotFirstByte) != 0
-            && LastFirstByteMs >= 0
-            && LastFirstByteMs <= SapiPlayIfNoEdgeFirstByteMs)
+        if (SelfTestSynthDelayMs > 0)
         {
-            edgePlayable = await AwaitEdgeAsync("on-time");
-            if (edgePlayable != null)
-            {
-                DiscardSapiBackup(sapiBackupTask);
-                if (SelfTestSynthDelayMs > 0)
-                    await Task.Delay(SelfTestSynthDelayMs, ct);
-                LastPathChosen = "edge-ws";
-                LastVoiceName = VoiceOverride ?? Voice;
-                _log.Info(
-                    $"tts_path_chosen=edge-ws voice={LastVoiceName} " +
-                    $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms " +
-                    $"file={Path.GetFileName(edgePlayable)} (sapi backup discarded)");
-                return edgePlayable;
-            }
-            _log.Info(
-                "edge-tts: first-byte callback but no playable file — " +
-                "falling through to SAPI backup play");
+            try { await Task.Delay(SelfTestSynthDelayMs, ct); }
+            catch (OperationCanceledException) { /* */ }
         }
 
-        // 2) No playable Edge by deadline → PLAY parallel SAPI backup (robotic only then).
-        // Budget: speech_end→first_audio ≤3500; text_ready is ~500–900ms, so ~2.5s TTS headroom.
-        if (sapiBackupTask != null && edgePlayable == null)
-        {
-            try
-            {
-                var remain = Math.Max(0, 2600 - (int)sw.ElapsedMilliseconds);
-                if (!sapiBackupTask.IsCompleted && remain > 0)
-                    await Task.WhenAny(sapiBackupTask, Task.Delay(remain));
-                if (sapiBackupTask.IsCompleted)
-                {
-                    var (sapiPath, sapiReadyMs) = await sapiBackupTask;
-                    if (sapiPath != null)
-                    {
-                        try { edgeCts.Cancel(); } catch { /* */ }
-                        if (SelfTestSynthDelayMs > 0)
-                            await Task.Delay(SelfTestSynthDelayMs, ct);
-                        LastFirstByteMs = sapiReadyMs;
-                        if (LastConnectMs < 0) LastConnectMs = LastFirstByteMs;
-                        onFirstAudioByte?.Invoke(new FileInfo(sapiPath).Length);
-                        LastPathChosen = "sapi";
-                        _log.Info(
-                            $"tts_path_chosen=sapi voice={LastVoiceName} " +
-                            $"(no playable Edge by {SapiPlayIfNoEdgeFirstByteMs}ms; backup ready @{sapiReadyMs}ms) " +
-                            $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms " +
-                            $"elapsed={sw.ElapsedMilliseconds}ms");
-                        return sapiPath;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                last = ex;
-                _log.Info($"TTS SAPI backup: {OneLine(ex.Message)}");
-                AppLog.WriteCrash("tts-sapi-backup", ex);
-            }
-        }
+        LastPathChosen = result.Engine;
+        LastConnectMs = result.ConnectMs;
+        LastFirstByteMs = result.FirstByteMs;
+        if (result.Engine == "edge-ws")
+            LastVoiceName = VoiceOverride ?? Voice;
+        try { onFirstAudioByte?.Invoke(new FileInfo(result.Path).Length); } catch { /* */ }
+        _log.Info(
+            $"tts_path_chosen={result.Engine} voice={LastVoiceName} " +
+            $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms " +
+            $"file={Path.GetFileName(result.Path)} phases={result.PhaseLog}");
+        return result.Path;
+    }
 
-        // 2b) Parallel backup empty — System.Speech/COM first if WinRT gate is busy (orphaned
-        // backup), else full ViaSapi. Own budget; never the speak/hedge CTS.
-        if (!DisableSapi && edgePlayable == null)
-        {
-            try
-            {
-                try { RotateSapiSta("sequential-after-edge-miss"); } catch { /* */ }
-                var seqSw = System.Diagnostics.Stopwatch.StartNew();
-                using var seqCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-                string? wav = null;
-                // If WinRT gate is held by an abandoned backup, skip WinRT and use STA voices.
-                var winrtBusy = !WinRtSynthGate.Wait(0);
-                if (!winrtBusy) WinRtSynthGate.Release();
-                if (winrtBusy)
-                {
-                    _log.Info("tts sequential: WinRT gate busy — System.Speech/COM only");
-                    wav = await ViaSapiStaOnlyAsync(text, seqCts.Token);
-                }
-                else
-                {
-                    wav = await ViaSapiAsync(text, seqCts.Token);
-                }
-                if (wav != null && TtsAudioGate.TryValidate(wav, out _, out _, out var sapiOk))
-                {
-                    try { edgeCts.Cancel(); } catch { /* */ }
-                    if (SelfTestSynthDelayMs > 0)
-                        await Task.Delay(SelfTestSynthDelayMs, ct);
-                    LastFirstByteMs = (int)seqSw.ElapsedMilliseconds;
-                    if (LastConnectMs < 0) LastConnectMs = LastFirstByteMs;
-                    onFirstAudioByte?.Invoke(new FileInfo(wav).Length);
-                    LastPathChosen = "sapi";
-                    _log.Info(
-                        $"tts_path_chosen=sapi voice={LastVoiceName} ({sapiOk}) " +
-                        $"(sequential after Edge miss; parallel backup empty) " +
-                        $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms");
-                    return wav;
-                }
-            }
-            catch (Exception ex)
-            {
-                last = ex;
-                _log.Info($"TTS SAPI sequential: {OneLine(ex.Message)}");
-                AppLog.WriteCrash("tts-sapi-seq", ex);
-            }
-        }
+    sealed class NullEngine(string name) : ITtsSynthEngine
+    {
+        public string Name => name;
+        public Task<string?> SynthesizeAsync(string text, CancellationToken cancelBestEffort)
+            => Task.FromResult<string?>(null);
+    }
 
-        // 3) Late Edge file still beats silence (neural) if hedge eventually produced audio.
-        if (edgeTask != null)
-        {
-            var late = await AwaitEdgeAsync("late");
-            if (late != null)
-            {
-                DiscardSapiBackup(sapiBackupTask);
-                LastPathChosen = "edge-ws";
-                LastVoiceName = VoiceOverride ?? Voice;
-                _log.Info(
-                    $"tts_path_chosen=edge-ws voice={LastVoiceName} (late Edge, no SAPI backup play) " +
-                    $"t_tts_connect={LastConnectMs}ms t_first_byte={LastFirstByteMs}ms");
-                return late;
-            }
-        }
-
-        DiscardSapiBackup(sapiBackupTask);
-        LastPathChosen = "none";
-        _log.Error("TTS недоступен", OneLine(last?.Message ?? "no backend"));
-        if (last != null) AppLog.WriteCrash("tts-final", last);
-        return null;
+    sealed class DelegateEngine(
+        string name,
+        Func<string, CancellationToken, Task<string?>> impl) : ITtsSynthEngine
+    {
+        public string Name => name;
+        public Task<string?> SynthesizeAsync(string text, CancellationToken cancelBestEffort)
+            => impl(text, cancelBestEffort);
     }
 
     /// <summary>

@@ -189,20 +189,14 @@ public sealed class StreamingTtsService
             if (firstByteAt == null) firstByteAt = elapsedMs();
         }
         var path = await _tts.SpeakToFileAsync(text, ct, OnFirst);
-        // Last-resort: force SAPI if hedged Edge produced nothing (keeps playback from hanging)
-        if (string.IsNullOrEmpty(path) && !EdgeTts.DisableSapi)
+        // Arbiter already falls back to pre-rendered WAV; keep a hard floor so pipeline never stalls.
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
         {
-            try
-            {
-                _log.Info($"tts_pipeline: sentence[{idx}] Edge empty → SpeakSapiOnly");
-                path = await _tts.SpeakSapiOnlyAsync(text, ct);
-                firstByteAt ??= elapsedMs();
-                OnFirst(0);
-            }
-            catch (Exception ex)
-            {
-                _log.Info($"tts_pipeline: SAPI last-resort fail: {ex.Message}");
-            }
+            path = TtsFallbackWav.WriteBeepWav();
+            firstByteAt ??= elapsedMs();
+            OnFirst(0);
+            try { _tts.LastPathChosen = "fallback-wav"; } catch { /* */ }
+            _log.Info($"tts_pipeline: sentence[{idx}] forced fallback-wav");
         }
         if (idx == 0)
         {

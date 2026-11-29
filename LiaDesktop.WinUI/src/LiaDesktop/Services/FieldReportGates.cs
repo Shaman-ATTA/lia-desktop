@@ -124,7 +124,7 @@ public static partial class SelfTestRunner
                 var playback = s.Turn.SpeechEndToPlaybackMs;
                 if (playback < 0) playback = s.Agent.StreamTts.LastPlaybackStartMs;
 
-                var engine = firstAudio >= 0 && s.Tts.LastPathChosen is "edge-ws" or "sapi"
+                var engine = firstAudio >= 0 && s.Tts.LastPathChosen is "edge-ws" or "sapi" or "fallback-wav"
                     ? s.Tts.LastPathChosen
                     : "none";
                 var lips = s.Agent.StreamTts.LastLipSyncTicks;
@@ -151,10 +151,11 @@ public static partial class SelfTestRunner
 
             var edgeN = engines.Count(e => e == "edge-ws");
             var sapiN = engines.Count(e => e == "sapi");
+            var fallbackN = engines.Count(e => e == "fallback-wav");
             var noneN = engines.Count(e => e == "none");
             L(
                 $"live_turn_latency: engines=[{string.Join(",", engines)}] " +
-                $"edge_ws={edgeN} sapi={sapiN} none={noneN}");
+                $"edge_ws={edgeN} sapi={sapiN} fallback_wav={fallbackN} none={noneN}");
 
             var sorted = samples.OrderBy(x => x).ToList();
             var median = sorted.Count % 2 == 1
@@ -162,7 +163,7 @@ public static partial class SelfTestRunner
                 : (sorted[sorted.Count / 2 - 1] + sorted[sorted.Count / 2]) / 2;
             var max = samples.Max();
             L($"live_turn_latency: samples(speech_end_to_first_audio)=[{string.Join(",", samples)}] median={median}ms max={max}ms");
-            if (samples.Count < 10 || samples.Any(v => v < 0))
+            if (samples.Count < 10 || samples.Any(v => v < 0) || noneN > 0)
             {
                 L("FAIL live_turn_latency: incomplete samples (no first audio on one or more turns)");
                 return 1;
@@ -174,9 +175,9 @@ public static partial class SelfTestRunner
             }
             for (var i = 0; i < engines.Count; i++)
             {
-                if (engines[i] == "sapi" && lipTicks[i] <= 0)
+                if ((engines[i] is "edge-ws" or "sapi" or "fallback-wav") && lipTicks[i] <= 0)
                 {
-                    L($"FAIL live_turn_latency: turn[{i}] engine=sapi but lip_sync_ticks=0");
+                    L($"FAIL live_turn_latency: turn[{i}] engine={engines[i]} but lip_sync_ticks=0");
                     return 1;
                 }
             }
