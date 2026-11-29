@@ -237,12 +237,9 @@ public sealed class StreamingTtsService
                     continue;
                 }
 
-                // Sentence 0 with real answer: SynthAnswerWithFillerAsync already played filler+answer.
+                // Sentence 0 with real answer: SynthAnswerWithFillerAsync already played + stamped order.
                 if (i == 0 && hasRealAnswer)
-                {
-                    lock (_gate) _playedOrder.Add(item.Idx);
                     continue;
-                }
 
                 if (i == 0 && item.FirstAudioMs >= 0)
                 {
