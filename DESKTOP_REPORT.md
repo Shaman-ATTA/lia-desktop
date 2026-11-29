@@ -1,9 +1,52 @@
 # Lia Desktop — ship report
 
-## v0.7.8 — TTS arbiter · Settings update notice — **Latest**
+## v0.7.9 — filler then real answer · answer_played — **Latest**
+
+https://github.com/Shaman-ATTA/lia-desktop/releases/tag/v0.7.9  
+CI: https://github.com/Shaman-ATTA/lia-desktop/actions/runs/46218440589 (`919f7d1`) · Latest non-draft
+
+### Product
+
+- Holding «Секунду…» by ~1500 ms after speech_end while Gemini/Edge are late (counts as first audio).
+- Real answer always follows when text exists; beep never counts as `answer_played`. EmptyReply phrase only when no text.
+- HUD always narrates answer text before/during filler.
+- Late Edge preferred as soon as it lands during backup/STA wait.
+
+### `live_turn_latency` (CI, 10 turns)
+
+| # | engine | t_text_ready | speech_end→first_audio | answer_played_ms | answer_after_text | tts_filler | lip |
+|---|--------|--------------|------------------------|------------------|-------------------|------------|-----|
+| 0 | edge-ws | 711 | 906 | 905 | 194 | 0 | 8 |
+| 1 | edge-ws | 749 | 910 | 910 | 161 | 0 | 8 |
+| 2 | edge-ws | 671 | 866 | 865 | 194 | 0 | 24 |
+| 3 | edge-ws | 681 | 914 | 913 | 232 | 0 | 8 |
+| 4 | edge-ws | 789 | 956 | 955 | 166 | 0 | 8 |
+| 5 | edge-ws | 742 | 1779 | 1778 | 1036 | 0 | 8 |
+| 6 | edge-ws | 733 | 901 | 900 | 167 | 0 | 8 |
+| 7 | edge-ws | 659 | 835 | 834 | 175 | 0 | 28 |
+| 8 | edge-ws | 767 | 997 | 996 | 229 | 0 | 8 |
+| 9 | edge-ws | 648 | 854 | 854 | 206 | 0 | 8 |
+
+**engines:** `edge_ws=10` `sapi=0` `fallback_wav=0` `none=0`  
+**PASS** median=**908**ms max=**1779**ms · answer_played=**10/10** · answer_after_text max=**1036**ms (≤5000)
+
+### Other hard gates
+
+| Gate | Result |
+|------|--------|
+| `frame_pacing` | PASS Idle/Listening/Thinking/Speaking |
+| `tts_order` / `barge_queue_cancel` | PASS |
+| `update_*` | PASS |
+| Prior wake/tts/stt/idle/ltm/… | PASS |
+| `SELFTEST PASS` | yes |
+| Units | 80/80 |
+
+Assets: `LiaDesktop-0.7.9-setup.exe`, `LiaDesktop-0.7.9-win-x64.zip`, `SHA256SUMS`, `selftest.txt`, update screenshots.
+
+## v0.7.8 — TTS arbiter · Settings update notice
 
 https://github.com/Shaman-ATTA/lia-desktop/releases/tag/v0.7.8  
-CI: https://github.com/Shaman-ATTA/lia-desktop/actions/runs/46207470693 (`f1401ee`) · Latest non-draft
+CI: https://github.com/Shaman-ATTA/lia-desktop/actions/runs/46207470693 (`f1401ee`)
 
 ### TTS arbitration
 
