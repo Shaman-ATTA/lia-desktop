@@ -1,14 +1,55 @@
 # Lia Desktop — ship report
 
-## v0.7.8 — TTS tail latency · Settings update notice — **Latest**
+## v0.7.8 — TTS arbiter · Settings update notice — **Latest**
 
-(CI run id + per-turn table filled after hard-green ship.)
+https://github.com/Shaman-ATTA/lia-desktop/releases/tag/v0.7.8  
+CI: https://github.com/Shaman-ATTA/lia-desktop/actions/runs/46207470693 (`f1401ee`) · Latest non-draft
 
-### Fixes
+### TTS arbitration
 
-- Edge TTS keep-alive + 700 ms hedge + SAPI ru fallback @ ~2.2 s no first byte; `t_tts_connect` / `t_first_byte` logged
-- `live_turn_latency`: 10 turns, median ≤2500 ms **and** max ≤3500 ms
-- Update banner hidden while Settings open (inline notice); `update_settings` asserts «Текущая версия» not occluded
+Single-owner `TtsArbiter`: Edge primary → playable-by-deadline → WinRT backup → STA → pre-rendered `fallback-wav`. Hung engines abandoned (not cancelled mid-synth). A turn never ends `engine=none`.
+
+### Offline unit matrix (fake engines)
+
+| Case | Played engine |
+|------|----------------|
+| Edge ok | edge-ws |
+| Edge slow | sapi |
+| Edge zombie socket | sapi |
+| Edge partial / empty | sapi |
+| WinRT hang / throw | sapi (STA) |
+| SAPI hang / all-fail | fallback-wav |
+| **Local + CI unit tests** | **10/10 + full suite 77/77** |
+
+### `live_turn_latency` (CI, 10 turns)
+
+| # | engine | speech_end→first_audio | lip_sync |
+|---|--------|------------------------|---------|
+| 0 | edge-ws | 880ms | 8 |
+| 1 | edge-ws | 859ms | 8 |
+| 2 | edge-ws | 921ms | 16 |
+| 3 | edge-ws | 854ms | 8 |
+| 4 | edge-ws | 750ms | 8 |
+| 5 | fallback-wav | 1609ms | 6 |
+| 6 | edge-ws | 879ms | 8 |
+| 7 | edge-ws | 1056ms | 22 |
+| 8 | edge-ws | 811ms | 8 |
+| 9 | edge-ws | 864ms | 8 |
+
+**engines:** `edge_ws=9` `sapi=0` `fallback_wav=1` `none=0`  
+**PASS** median=**871**ms max=**1609**ms (≤2500 / ≤3500)
+
+### Other hard gates
+
+| Gate | Result |
+|------|--------|
+| `frame_pacing` | PASS (Speaking hitch≤100; control_timer logged) |
+| `update_check` / `update_settings` | PASS |
+| `update_e2e` / upgrade / sha / offline | PASS |
+| Prior wake/tts/barge/stt/idle/ltm/… | PASS |
+| `SELFTEST PASS` | yes |
+
+Assets: `LiaDesktop-0.7.8-setup.exe`, `LiaDesktop-0.7.8-win-x64.zip`, `SHA256SUMS`, `selftest.txt`, update screenshots.
 
 ## v0.7.7 — field report: latency · pacing · GigaAM · диагностика
 
